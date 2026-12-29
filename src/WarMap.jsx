@@ -1475,9 +1475,21 @@ function SetupView({ wm }) {
       const data = parsed?.data;
       const keys = data && typeof data === "object" ? Object.keys(data).filter(k => k.startsWith(P)) : [];
       if (!keys.length) throw new Error("No War Map data in this file.");
-      if (!window.confirm(`Import ${keys.length} War Map records? Settings, goals, weeks and months are replaced; days are merged (the file wins on the same date).`)) return;
+      if (!window.confirm(`Import ${keys.length} War Map records? Goals, weeks and months are replaced; days and settings are merged (the file wins where both have the same date, setting or routine item).`)) return;
       keys.forEach(k => {
-        const value = k.startsWith(P + "days-") ? { ...store.get(k, {}), ...data[k] } : data[k];
+        let value = data[k];
+        if (k.startsWith(P + "days-")) value = { ...store.get(k, {}), ...data[k] };
+        // A file can carry only some settings (e.g. just a routine): keep the rest, and merge routine items by id
+        if (k === K_CONFIG) {
+          const current = store.get(K_CONFIG, {});
+          value = { ...current, ...data[k] };
+          if (Array.isArray(data[k].routine)) {
+            const incoming = new Map(data[k].routine.map(r => [r.id, r]));
+            const kept = (current.routine || []).map(r => incoming.get(r.id) || r);
+            const added = data[k].routine.filter(r => !(current.routine || []).some(c => c.id === r.id));
+            value.routine = [...kept, ...added];
+          }
+        }
         store.set(k, value);
       });
       setImportMsg({ ok: true, text: `Imported ${keys.length} records.` });
