@@ -716,6 +716,7 @@ function YearView({ wm, year, setYear, openDay, goSetup }) {
 }
 
 function MissionsBand({ wm, year }) {
+  const narrow = useNarrow();
   const m = wm.missionFor(year);
   const side = m.side || [];
   const done = side.filter(s => s.done).length;
@@ -729,7 +730,7 @@ function MissionsBand({ wm, year }) {
   const setSide = (next) => wm.setMission(year, { side: next });
   return (
     <section aria-label={`${year} missions`} style={{ background: C.green, color: C.ink }}>
-      <div className="wm-wrap" style={{ paddingBlock: "32px 40px", display: "flex", flexDirection: "column", gap: 14 }}>
+      <div className="wm-wrap" style={{ paddingBlock: "28px 36px", display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <span style={{ fontSize: 13, fontWeight: 700, letterSpacing: ".06em" }}>MAIN MISSION · {year}</span>
           <span style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -750,38 +751,46 @@ function MissionsBand({ wm, year }) {
           <input id={id + "m"} autoFocus value={draftMain} onChange={(e) => setDraftMain(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEditing(false); }}
             placeholder={`The one thing that makes ${year} a win`}
-            style={field({ minHeight: 64, fontFamily: DISPLAY, fontSize: "clamp(24px, 3vw, 36px)", fontWeight: 700, border: `2px solid ${C.ink}` })} />
+            style={field({ minHeight: 56, fontFamily: DISPLAY, fontSize: "clamp(22px, 2.4vw, 30px)", fontWeight: 700, border: `2px solid ${C.ink}` })} />
           <label htmlFor={id + "c"} style={{ fontSize: 13, fontWeight: 700 }}>The line under it</label>
           <textarea id={id + "c"} rows={2} value={draftCreed} onChange={(e) => setDraftCreed(e.target.value)}
             placeholder="Why this year matters. Read it every morning."
             style={field({ padding: "10px 12px", lineHeight: 1.5, resize: "vertical", border: `2px solid ${C.ink}` })} />
         </>) : (<>
-          <h1 style={{ margin: 0, fontFamily: DISPLAY, fontSize: "clamp(34px, 4.6vw, 64px)", lineHeight: 1.02, fontWeight: 700, letterSpacing: "-.03em", textWrap: "balance", overflowWrap: "anywhere", opacity: m.main ? 1 : 0.6 }}>
+          <h1 style={{ margin: 0, fontFamily: DISPLAY, fontSize: "clamp(26px, 3vw, 40px)", lineHeight: 1.1, fontWeight: 700, letterSpacing: "-.02em", textWrap: "balance", overflowWrap: "anywhere", opacity: m.main ? 1 : 0.6 }}>
             {m.main || `The one thing that makes ${year} a win.`}
           </h1>
-          {wm.config.mission && <p style={{ margin: 0, fontSize: 17, lineHeight: 1.5, maxWidth: 860 }}>{wm.config.mission}</p>}
+          {wm.config.mission && <p style={{ margin: 0, fontSize: 16, lineHeight: 1.5, maxWidth: 860 }}>{wm.config.mission}</p>}
         </>)}
 
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginTop: 18 }}>
           <h2 style={h2}>Side missions</h2>
           {side.length > 0 && <span style={{ fontFamily: DISPLAY, fontSize: 16, fontWeight: 500 }}>{done} of {side.length} done</span>}
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(260px, 100%), 1fr))", gap: 14 }}>
+        {/* The cards share the full width and get smaller as more are added. Past one
+            row they wrap into equal columns (auto-fit), with a slim Add tile at the end. */}
+        <div style={{ display: "flex", flexWrap: narrow ? "wrap" : "nowrap", alignItems: "stretch", gap: 14 }}>
+          {(side.length > 0 || adding) && (
+          <div style={{ flex: "1 1 0", minWidth: 0, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(170px, 100%), 1fr))", gap: 14 }}>
           {side.map(s => (
-            <SideMissionCard key={s.id} wm={wm} year={year} s={s}
+            <SideMissionCard key={s.id} wm={wm} year={year} s={s} count={side.length}
               onToggle={() => setSide(side.map(x => (x.id === s.id ? { ...x, done: !x.done } : x)))}
               onRemove={() => setSide(side.filter(x => x.id !== s.id))} />
           ))}
-          {adding ? (
-            <div style={{ background: C.white, borderRadius: 16, padding: "16px 18px", minHeight: 150, display: "flex", flexDirection: "column", justifyContent: "center", gap: 10 }}>
+          {adding && (
+            <div style={{ gridColumn: "1 / -1", background: C.white, borderRadius: 16, padding: "16px 18px", display: "flex", flexDirection: "column", justifyContent: "center", gap: 10 }}>
               <AddForm placeholder="A side mission" label="New side mission" areas={[{ id: "", tag: "No area" }, ...wm.areas]} defaultArea=""
                 onAdd={(text, area) => { setSide([...side, { id: uid(), text, done: false, ...(area ? { area } : {}) }]); setAdding(false); }} />
               <button type="button" onClick={() => setAdding(false)} style={linkBtn({ color: C.ink2, alignSelf: "flex-start" })}>Cancel</button>
             </div>
-          ) : (
-            <button type="button" onClick={() => setAdding(true)} className="wm-hover"
-              style={{ border: "2px dashed rgba(11,11,16,.45)", borderRadius: 16, minHeight: 150, background: "transparent", fontSize: 16, fontWeight: 700, color: C.ink, cursor: "pointer" }}>
-              + Add a side mission
+          )}
+          </div>
+          )}
+          {!adding && (
+            <button type="button" onClick={() => setAdding(true)} className="wm-hover" aria-label="Add a side mission"
+              style={{ flex: side.length && !narrow ? "0 0 104px" : "1 1 100%", minHeight: side.length && !narrow ? 150 : 64, border: "2px dashed rgba(11,11,16,.45)", borderRadius: 16, background: "transparent", color: C.ink, cursor: "pointer", display: "flex", flexDirection: side.length && !narrow ? "column" : "row", alignItems: "center", justifyContent: "center", gap: 6, fontSize: 15, fontWeight: 700 }}>
+              <span aria-hidden="true" style={{ fontFamily: DISPLAY, fontSize: side.length && !narrow ? 28 : 20, lineHeight: 1 }}>+</span>
+              {side.length ? "Add" : "Add a side mission"}
             </button>
           )}
         </div>
@@ -790,7 +799,7 @@ function MissionsBand({ wm, year }) {
   );
 }
 
-function SideMissionCard({ wm, year, s, onToggle, onRemove }) {
+function SideMissionCard({ wm, year, s, count, onToggle, onRemove }) {
   const area = s.area ? wm.areaOf(s.area) : null;
   const goals = area ? wm.goals.filter(g => g.year === year && sameArea(g.area, area.id) && g.status !== "moved") : [];
   const hit = goals.filter(g => g.status === "hit").length;
@@ -799,15 +808,15 @@ function SideMissionCard({ wm, year, s, onToggle, onRemove }) {
     : (s.done ? "Done" : "Tick it when it's done");
   const pct = s.done ? 1 : goals.length ? hit / goals.length : 0;
   return (
-    <div style={{ background: C.white, borderRadius: 16, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 10, minHeight: 150 }}>
+    <div style={{ minWidth: 0, background: C.white, borderRadius: 16, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 10, minHeight: 150 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: ".04em", textTransform: "uppercase", color: C.greenText }}>{area ? area.name : "Side mission"}</span>
+        <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: ".04em", textTransform: "uppercase", color: C.greenText, minWidth: 0, overflowWrap: "anywhere" }}>{area ? area.name : "Side mission"}</span>
         <span style={{ display: "flex", alignItems: "center", gap: 2 }}>
           <input type="checkbox" aria-label={`Done: ${s.text}`} checked={!!s.done} onChange={onToggle} style={{ width: 22, height: 22, margin: 0 }} />
           <IconBtn label={`Remove side mission: ${s.text}`} onClick={onRemove} />
         </span>
       </div>
-      <span style={{ fontFamily: DISPLAY, fontSize: "clamp(22px, 2.2vw, 30px)", lineHeight: 1.1, fontWeight: 700, letterSpacing: "-.02em", overflowWrap: "anywhere", color: s.done ? C.muted : C.ink, textDecoration: s.done ? "line-through" : "none" }}>{s.text}</span>
+      <span style={{ fontFamily: DISPLAY, fontSize: `clamp(20px, 2.2vw, ${count <= 3 ? 30 : count === 4 ? 26 : count === 5 ? 23 : 20}px)`, lineHeight: 1.1, fontWeight: 700, letterSpacing: "-.02em", overflowWrap: "anywhere", color: s.done ? C.muted : C.ink, textDecoration: s.done ? "line-through" : "none" }}>{s.text}</span>
       <span style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
         {(area || s.done) && <span style={{ display: "flex" }}><Bar pct={pct} label={`${s.text} progress`} track={C.mist} /></span>}
         <span style={{ fontSize: 12, fontWeight: 600, color: C.ink2 }}>{caption}</span>
