@@ -874,6 +874,10 @@ export default function App() {
       const uid = session.user.id;
       try { await pushAllToSupabase(uid); } catch (e) { console.error("[sync] login push failed:", e); }
       try { await pullMissingFromSupabase(uid); } catch (e) { console.error("[sync] login fill failed:", e); }
+      // Lets tabs that write on their own (War Map routine) wait for this first pull
+      window.__yzInitialSync = true;
+      window.dispatchEvent(new CustomEvent("yz-synced"));
+      window.dispatchEvent(new CustomEvent("yz-reload"));
       const day = todayStr();
       setSelectedDay(day);
       const savedSections = ls.get("yz-sections") || DEFAULT_SECTIONS;
@@ -1359,7 +1363,7 @@ export default function App() {
         </div>
       )}
 
-      {activeTab === "plan" && <WarMap session={session} darkMode={isDark} />}
+      {activeTab === "plan" && <WarMap session={session} />}
 
       {activeTab === "journal" && (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "calc(100vh - 52px)", color: isDark ? "#2a2a2a" : "#ccc", fontFamily: "system-ui", fontSize: 14, letterSpacing: 1 }}>

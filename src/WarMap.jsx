@@ -1,59 +1,74 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, useId } from "react";
 import { supabase } from "./supabase";
 
 // ─── War Map ──────────────────────────────────────────────────────────────────
-// The yearly planning spreadsheet, rebuilt: year → quarter goals → month →
-// week targets + review → day plan. Recurring routine is generated, unfinished
-// tasks roll forward (and count how often they were pushed), day ratings feed a
-// year heatmap, and the scoreboard measures goals instead of describing them.
-// Everything persists to localStorage under "yz-wm-*" and syncs via yz_data.
+// The yearly planning spreadsheet, rebuilt as an app.
+//   Year:  main mission + side missions, then a wall planner: each quarter's
+//          goals beside its three months, one square per day, coloured by the
+//          day's rating.
+//   Month: a calendar with weekly goals, today's task count, a Big Picture
+//          week view with lanes, and a planner drawer for any day or week.
+//   Setup: routine, scoreboard numbers, ratings, areas, lanes, rules, data.
+// The daily routine is seeded as tasks on each day. A day is won when it is
+// claimed; unrated past days count as lost and break the green chain.
+// Everything lives in localStorage under "yz-wm-*" and syncs through yz_data.
 
-// ─── Constants ────────────────────────────────────────────────────────────────
+// ─── Storage keys ─────────────────────────────────────────────────────────────
 const P        = "yz-wm-";
 const K_CONFIG = P + "config";
 const K_GOALS  = P + "goals";
 const K_WEEKS  = P + "weeks";
 const K_MONTHS = P + "months";
-const daysKey  = (mk) => `${P}days-${mk}`;
-const VIEW_KEY = "wm-view"; // UI-only, deliberately outside the synced yz- namespace
+const daysKey  = (ym) => `${P}days-${ym}`;
+// UI-only preferences, deliberately outside the synced yz- namespace
+const VIEW_KEY = "wm-view";
+const TAB_KEY  = "wm-month-tab";
+
+// ─── Look ─────────────────────────────────────────────────────────────────────
+const C = {
+  ink: "#0B0B10", ink2: "#34373F", muted: "#5A5F69", faint: "#8A9099",
+  line: "#E6E8EB", line2: "#D5D8DD", wash: "#F1F2F4", wash2: "#F7F8F9",
+  green: "#00A862", greenText: "#00703F", mist: "#EAFAF2", mistLine: "#B7E6CD",
+  danger: "#B4321A", white: "#FFFFFF",
+};
+const DISPLAY = "'Space Grotesk', Inter, system-ui, sans-serif";
+const BODY    = "Inter, system-ui, -apple-system, 'Segoe UI', sans-serif";
 
 const RATINGS = [
-  { id: "won",  color: "#22c55e", label: "Won the day" },
-  { id: "ok",   color: "#f59e0b", label: "Showed up, not enough" },
-  { id: "lost", color: "#ef4444", label: "Lost the day" },
-  { id: "rest", color: "#A78BFA", label: "Rest / off" },
-  { id: "away", color: "#60A5FA", label: "Away / travel" },
+  { id: "won",  name: "Won the day",           short: "Won",       bg: C.green,   fg: C.ink },
+  { id: "ok",   name: "Showed up, not enough", short: "Showed up", bg: "#E9AE2C", fg: C.ink },
+  { id: "lost", name: "Lost the day",          short: "Lost",      bg: "#CC4125", fg: C.white },
+  { id: "rest", name: "Rest / off",            short: "Rest",      bg: "#8C82D2", fg: C.ink },
+  { id: "away", name: "Away / travel",         short: "Away",      bg: "#5FA2DE", fg: C.ink },
 ];
+const RATING      = Object.fromEntries(RATINGS.map(r => [r.id, r]));
+const UNRATED_BG  = "#DADDE2";
+const AUTO_LOST   = "repeating-linear-gradient(135deg, #CC4125 0 3px, #F2C9BF 3px 6px)";
+const isOff       = (r) => r === "rest" || r === "away";
 
-const WEEKDAYS    = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const MONTH_SHORT = MONTH_NAMES.map(m => m.slice(0, 3).toUpperCase());
-
-const CARRY_LOOKBACK = 14; // days scanned for unfinished tasks
-const NAG_ROLLS      = 3;  // pushed this many times → flagged
-
-// Mirrors App.jsx DEFAULT_SECTIONS so tags match the Goals tab when yz-sections is unset
-const DEFAULT_AREAS = {
-  business: { label: "Business", color: "#00FF88", goal: "Leave Corporate · £15k/month" },
-  fatLoss:  { label: "Fat Loss", color: "#FF6B35", goal: "102 kg → 85 kg" },
-  savings:  { label: "Savings",  color: "#FFD700", goal: "£15k → £100k" },
-  social:   { label: "Grow @X",  color: "#A78BFA", goal: "0 → 5,000 Followers" },
-};
-const LIFE_AREA = { id: "life", label: "Life", color: "#8a8a8a" };
+// Generic defaults, used only until Setup or the Goals tab defines areas
+const DEFAULT_AREAS = [
+  { id: "business", tag: "BIZ",  name: "Business", target: "Leave corporate · £15k/month" },
+  { id: "fatLoss",  tag: "FAT",  name: "Fat Loss", target: "102 kg → 85 kg" },
+  { id: "savings",  tag: "SAV",  name: "Savings",  target: "£15k → £100k" },
+  { id: "social",   tag: "@X",   name: "Grow @X",  target: "0 → 5,000 followers" },
+  { id: "life",     tag: "LIFE", name: "Life",     target: "" },
+];
+const AREA_TAGS = { business: "BIZ", fatLoss: "FAT", savings: "SAV", social: "@X", growX: "@X", life: "LIFE" };
+const sameArea  = (a, b) => a === b || ((a === "social" || a === "growX") && (b === "social" || b === "growX"));
 
 const DEFAULT_CONFIG = {
   mission: "",
   rules: [],
   quarterNotes: {},
   routine: [],
+  ratingLabels: {},
   metrics: [
     { id: "m-hours",    label: "Hours worked",  unit: "h",  agg: "sum",  target: 20,   dir: "up" },
     { id: "m-outreach", label: "Outreach sent", unit: "",   agg: "sum",  target: 500,  dir: "up" },
     { id: "m-weight",   label: "Weight",        unit: "kg", agg: "last", target: null, dir: "down" },
   ],
-  ratingLabels: {},
 };
-
 const EMPTY_DAY   = { tasks: [], routine: {}, rating: null, metrics: {}, note: "" };
 const EMPTY_WEEK  = { targets: [], review: {}, ai: null };
 const EMPTY_MONTH = { objectives: [], notes: "" };
@@ -67,79 +82,96 @@ Reply in plain text: at most 6 short lines, each starting with "- ". No preamble
 - the single most important target for next week, as a measurable number
 Only cite facts present in the data. If the week has too little data to judge, say exactly what was not logged.`;
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-const ls = {
-  get(k) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } },
-  // Records yz-ts like App.jsx so focus/realtime pulls don't overwrite newer local edits
-  set(k, v) {
-    try {
-      localStorage.setItem(k, JSON.stringify(v));
-      const ts = JSON.parse(localStorage.getItem("yz-ts") || "{}");
-      ts[k] = Date.now();
-      localStorage.setItem("yz-ts", JSON.stringify(ts));
-    } catch {}
-  },
-};
-
-// Local-date keys (YYYY-MM-DD) — never toISOString, which shifts days across UTC
-const pad       = (n) => String(n).padStart(2, "0");
-const toKey     = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const fromKey   = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
-const todayKey  = () => toKey(new Date());
-const addDays   = (s, n) => { const d = fromKey(s); d.setDate(d.getDate() + n); return toKey(d); };
-const weekdayIx = (s) => (fromKey(s).getDay() + 6) % 7; // Mon = 0
-const mondayOf  = (s) => addDays(s, -weekdayIx(s));
-const monthOf   = (s) => s.slice(0, 7);
-const quarterOf = (s) => Math.floor((Number(s.slice(5, 7)) - 1) / 3) + 1;
-const daysInMonth = (y, m0) => new Date(y, m0 + 1, 0).getDate();
+// ─── Dates (local YYYY-MM-DD keys; never toISOString, which shifts days) ──────
+const pad        = (n) => String(n).padStart(2, "0");
+const toKey      = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const fromKey    = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const todayKey   = () => toKey(new Date());
+const addDays    = (s, n) => { const d = fromKey(s); d.setDate(d.getDate() + n); return toKey(d); };
+const weekdayIx  = (s) => (fromKey(s).getDay() + 6) % 7; // Monday = 0
+const mondayOf   = (s) => addDays(s, -weekdayIx(s));
+const monthOf    = (s) => s.slice(0, 7);
+const quarterOf  = (s) => Math.floor((Number(s.slice(5, 7)) - 1) / 3) + 1;
+const daysInMonth  = (y, m0) => new Date(y, m0 + 1, 0).getDate();
 const quarterRange = (y, q) => [`${y}-${pad(q * 3 - 2)}-01`, toKey(new Date(y, q * 3, 0))];
-const fmtDay = (s, opts = { weekday: "short", day: "numeric", month: "short" }) => fromKey(s).toLocaleDateString("en-GB", opts);
+const daysBetween  = (a, b) => Math.round((fromKey(b) - fromKey(a)) / 86400000);
+const dayOfYear    = (s) => daysBetween(`${s.slice(0, 4)}-01-01`, s) + 1;
+const daysInYear   = (y) => daysBetween(`${y}-01-01`, `${y + 1}-01-01`);
 const isoWeek = (s) => {
   const d = fromKey(s);
   const u = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
   u.setUTCDate(u.getUTCDate() + 4 - (u.getUTCDay() || 7));
   return Math.ceil(((u - Date.UTC(u.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
 };
+const MONTHS   = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const MON3     = MONTHS.map(m => m.slice(0, 3));
+const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const longDate  = (s) => `${WEEKDAYS[weekdayIx(s)]} ${fromKey(s).getDate()} ${MONTHS[fromKey(s).getMonth()]}`;
+const shortDate = (s) => `${fromKey(s).getDate()} ${MON3[fromKey(s).getMonth()]}`;
+
+// ─── Small helpers ────────────────────────────────────────────────────────────
 const uid     = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-const clamp01 = (x) => Math.max(0, Math.min(1, x));
 const num     = (v) => (v === "" || v == null || Number.isNaN(Number(v)) ? null : Number(v));
-const fmtNum  = (v) => (v == null ? "—" : Number.isInteger(v) ? String(v) : v.toFixed(1));
+const fmt     = (v) => (v == null ? "—" : (Math.round(v * 10) / 10).toLocaleString("en-GB"));
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const isLive  = (t) => !t.movedTo && !t.dropped;
+const slug    = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "lane";
+const title1  = (s) => s.toLowerCase().replace(/^./, c => c.toUpperCase());
+const readLocal  = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const writeLocal = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
 
-const isOpenTask = (task) => !task.done && !task.movedTo && !task.dropped;
-const isLiveTask = (task) => !task.movedTo && !task.dropped;
-
-function dayStats(day, routine) {
-  const tasks = day.tasks.filter(isLiveTask);
-  const total = tasks.length + routine.length;
-  const done  = tasks.filter(x => x.done).length + routine.filter(r => day.routine?.[r.id]).length;
-  return { total, done, pct: total ? done / total : null };
-}
-
-function suggestRating(pct) {
-  if (pct == null) return null;
-  if (pct >= 0.8) return "won";
-  if (pct >= 0.5) return "ok";
-  return "lost";
-}
+const ls = {
+  get(k) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } },
+  // Records yz-ts like App.jsx so focus and realtime pulls don't overwrite newer local edits
+  set(k, v) {
+    try {
+      localStorage.setItem(k, JSON.stringify(v));
+      const ts = JSON.parse(localStorage.getItem("yz-ts") || "{}");
+      ts[k] = Date.now();
+      localStorage.setItem("yz-ts", JSON.stringify(ts));
+    } catch { /* storage full or blocked */ }
+  },
+};
 
 // ─── Store: cached localStorage + debounced Supabase upserts ──────────────────
+const sync = { pending: new Set(), failed: false, listeners: new Set(), emit() { this.listeners.forEach(fn => fn()); } };
+
+function useSyncStatus(signedIn) {
+  const [, force] = useState(0);
+  useEffect(() => {
+    const fn = () => force(n => n + 1);
+    sync.listeners.add(fn);
+    return () => sync.listeners.delete(fn);
+  }, []);
+  if (!signedIn) return { tone: "warn", text: "Saved on this device only" };
+  if (sync.pending.size) return { tone: "dim", text: "Saving…" };
+  if (sync.failed) return { tone: "warn", text: "Couldn't reach your account. Kept on this device" };
+  return { tone: "ok", text: "Saved" };
+}
+
 function useStore(session) {
   const cache  = useRef({});
   const timers = useRef({});
   const [rev, setRev] = useState(0);
   const userId = session?.user?.id;
 
-  const push = useCallback((key, value) => {
-    if (!userId) return;
+  const upload = useCallback(async (key) => {
     clearTimeout(timers.current[key]);
-    timers.current[key] = setTimeout(async () => {
-      delete timers.current[key];
+    delete timers.current[key];
+    try {
       const { error } = await supabase.from("yz_data").upsert(
-        { user_id: userId, key, value, updated_at: new Date().toISOString() },
+        { user_id: userId, key, value: ls.get(key), updated_at: new Date().toISOString() },
         { onConflict: "user_id,key" }
       );
-      if (error) console.error("[war-map] sync failed for", key, error);
-    }, 800);
+      if (error) throw error;
+      sync.failed = false;
+    } catch (e) {
+      console.error("[war-map] sync failed for", key, e);
+      sync.failed = true;
+    } finally {
+      if (!timers.current[key]) sync.pending.delete(key);
+      sync.emit();
+    }
   }, [userId]);
 
   const get = useCallback((key, fallback) => {
@@ -150,9 +182,14 @@ function useStore(session) {
   const set = useCallback((key, value) => {
     cache.current[key] = value;
     ls.set(key, value);
-    push(key, value);
+    if (userId) {
+      clearTimeout(timers.current[key]);
+      timers.current[key] = setTimeout(() => upload(key), 800);
+      sync.pending.add(key);
+      sync.emit();
+    }
     setRev(r => r + 1);
-  }, [push]);
+  }, [userId, upload]);
 
   // App dispatches yz-reload after pulling newer data from another device
   useEffect(() => {
@@ -161,443 +198,1460 @@ function useStore(session) {
     return () => window.removeEventListener("yz-reload", onReload);
   }, []);
 
+  // Send pending edits straight away when the app is hidden or closed
+  useEffect(() => {
+    const flush = () => { if (document.visibilityState === "hidden") Object.keys(timers.current).forEach(upload); };
+    document.addEventListener("visibilitychange", flush);
+    return () => document.removeEventListener("visibilitychange", flush);
+  }, [upload]);
+
   return { get, set, rev };
 }
 
-// ─── Small UI pieces ──────────────────────────────────────────────────────────
-const inputStyle = (t, extra) => ({
-  background: t.input, border: `1px solid ${t.inputBorder}`, borderRadius: 8, color: t.text,
-  fontSize: 13, padding: "8px 10px", fontFamily: "inherit", outline: "none", minWidth: 0, ...extra,
-});
-
-const btnStyle = (t, variant = "ghost", extra) => ({
-  background: variant === "solid" ? t.text : "transparent",
-  color: variant === "solid" ? t.bg : t.sub,
-  border: `1px solid ${variant === "solid" ? t.text : t.inputBorder}`,
-  borderRadius: 8, padding: "7px 12px", fontSize: 12, fontWeight: 600, cursor: "pointer",
-  fontFamily: "inherit", whiteSpace: "nowrap", ...extra,
-});
-
-const iconBtn = (t, extra) => ({
-  background: "none", border: "none", color: t.dim, cursor: "pointer", fontSize: 15,
-  lineHeight: 1, padding: "2px 4px", flexShrink: 0, fontFamily: "inherit", ...extra,
-});
-
-function Card({ t, title, right, children, style }) {
-  return (
-    <section style={{ background: t.card, border: `1px solid ${t.border}`, borderRadius: 14, padding: 16, minWidth: 0, ...style }}>
-      {(title || right) && (
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12, minHeight: 20 }}>
-          <h3 style={{ fontSize: 10, color: t.sub, letterSpacing: 2, fontWeight: 700, margin: 0 }}>{title}</h3>
-          {right}
-        </div>
-      )}
-      {children}
-    </section>
-  );
+// True once App.jsx has pulled this account's data on open. Until then the War
+// Map writes nothing by itself, so a device that opens straight onto this tab
+// can't replace data saved from another device with an empty copy.
+function useInitialSync() {
+  const [done, setDone] = useState(() => !!window.__yzInitialSync);
+  useEffect(() => {
+    if (done) return;
+    const on = () => setDone(true);
+    window.addEventListener("yz-synced", on);
+    const id = setInterval(() => { if (window.__yzInitialSync) setDone(true); }, 500);
+    return () => { window.removeEventListener("yz-synced", on); clearInterval(id); };
+  }, [done]);
+  return done;
 }
 
-function Check({ on, color = "#22c55e", onClick, t, label, size = 20 }) {
-  return (
-    <button
-      onClick={onClick}
-      aria-pressed={on}
-      aria-label={label}
-      style={{
-        width: size, height: size, borderRadius: Math.round(size * 0.3), flexShrink: 0, padding: 0, cursor: "pointer",
-        border: `1.5px solid ${on ? color : t.checkBorder}`, background: on ? color : "transparent",
-        color: "#0a0a0a", fontSize: Math.round(size * 0.6), fontWeight: 800, lineHeight: 1,
-        display: "flex", alignItems: "center", justifyContent: "center",
-      }}
-    >{on ? "✓" : ""}</button>
-  );
+// ─── Defaults derived from older data ─────────────────────────────────────────
+function deepWorkFromRoutine(routine) {
+  const hours = [0, 0, 0, 0, 0, 0, 0];
+  let found = false;
+  (routine || []).forEach(r => {
+    const m = /deep work\D*(\d+(?:\.\d+)?)/i.exec(r.label || "");
+    if (!m || r.end) return;
+    found = true;
+    (r.days || []).forEach((on, i) => { if (on) hours[i] = Math.max(hours[i], Number(m[1])); });
+  });
+  return found ? hours : [2, 2, 2, 2, 6, 6, 6];
 }
 
-// Spans so it can sit inside buttons (goal lines) as well as blocks
-function Bar({ pct, color, t, h = 4 }) {
-  return (
-    <span style={{ display: "block", height: h, background: t.track, borderRadius: h, overflow: "hidden" }}>
-      <span style={{ display: "block", width: `${clamp01(pct || 0) * 100}%`, height: "100%", background: color, borderRadius: h, transition: "width 0.3s" }} />
-    </span>
-  );
+function areasFromSections() {
+  const sections = ls.get("yz-sections");
+  if (!sections) return DEFAULT_AREAS.map(a => ({ ...a }));
+  const areas = Object.entries(sections).map(([id, s]) => ({
+    id, tag: AREA_TAGS[id] || id.slice(0, 4).toUpperCase(), name: s.label || id, target: s.goal || "",
+  }));
+  if (!areas.some(a => a.id === "life")) areas.push({ id: "life", tag: "LIFE", name: "Life", target: "" });
+  return areas;
 }
 
-function AreaPicker({ value, areas, onChange }) {
-  const a = areas.find(x => x.id === value) || LIFE_AREA;
-  return (
-    <span title={a.label} style={{ position: "relative", width: 16, height: 20, flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
-      <span style={{ width: 9, height: 9, borderRadius: "50%", background: a.color }} />
-      <select
-        value={a.id}
-        onChange={e => onChange(e.target.value)}
-        aria-label="Area"
-        style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer", width: "100%" }}
-      >
-        {areas.map(x => <option key={x.id} value={x.id}>{x.label}</option>)}
-      </select>
-    </span>
-  );
-}
+// ─── The War Map model ────────────────────────────────────────────────────────
+function useWarMap(store, today, signedIn) {
+  const config = { ...DEFAULT_CONFIG, ...store.get(K_CONFIG, {}) };
+  if (!Array.isArray(config.deepWorkHours) || config.deepWorkHours.length !== 7) config.deepWorkHours = deepWorkFromRoutine(config.routine);
+  if (!Array.isArray(config.areas) || !config.areas.length) config.areas = areasFromSections();
+  const goals  = store.get(K_GOALS, []);
+  const weeks  = store.get(K_WEEKS, {});
+  const months = store.get(K_MONTHS, {});
+  const areas  = config.areas;
+  const routineMap = new Map(config.routine.map(r => [r.id, r]));
 
-function InlineText({ value, onSave, t, style, placeholder = "—" }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft]     = useState(value);
-  const cancelled = useRef(false);
-  useEffect(() => { if (!editing) setDraft(value); }, [value, editing]);
-
-  const commit = () => {
-    setEditing(false);
-    if (cancelled.current) { cancelled.current = false; return; }
-    const v = draft.trim();
-    if (v && v !== value) onSave(v);
+  const currentConfig = () => ({ ...config, ...store.get(K_CONFIG, {}) });
+  const setConfig = (patch) => store.set(K_CONFIG, { ...currentConfig(), ...patch });
+  const setGoals  = (fn) => store.set(K_GOALS, fn(store.get(K_GOALS, [])));
+  const setWeek   = (monday, fn) => {
+    const all = store.get(K_WEEKS, {});
+    store.set(K_WEEKS, { ...all, [monday]: fn({ ...EMPTY_WEEK, ...(all[monday] || {}) }) });
+  };
+  const setMonth  = (ym, fn) => {
+    const all = store.get(K_MONTHS, {});
+    store.set(K_MONTHS, { ...all, [ym]: fn({ ...EMPTY_MONTH, ...(all[ym] || {}) }) });
   };
 
-  if (editing) {
-    return (
-      <input
-        autoFocus
-        value={draft}
-        onChange={e => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={e => {
-          if (e.key === "Enter") e.currentTarget.blur();
-          if (e.key === "Escape") { cancelled.current = true; e.currentTarget.blur(); }
-        }}
-        style={inputStyle(t, { padding: "3px 6px", width: "100%", ...style })}
-      />
-    );
-  }
+  const getDay    = (d) => ({ ...EMPTY_DAY, ...(store.get(daysKey(monthOf(d)), {})[d] || {}) });
+  const updateDay = (d, fn) => {
+    const key = daysKey(monthOf(d));
+    const all = store.get(key, {});
+    store.set(key, { ...all, [d]: fn({ ...EMPTY_DAY, ...(all[d] || {}) }) });
+  };
+  const patchTask = (d, id, patch) => updateDay(d, day => ({ ...day, tasks: day.tasks.map(t => (t.id === id ? { ...t, ...patch } : t)) }));
+  // Pushes a task to a later day and keeps a record of the push on the original
+  const moveTask = (task, from, to) => {
+    if (from === to) return;
+    patchTask(from, task.id, { movedTo: to });
+    updateDay(to, day => ({ ...day, tasks: [...day.tasks, {
+      id: uid(), text: task.text, area: task.area, done: false,
+      rolled: (task.rolled || 0) + 1, origin: task.origin || from, ...(task.lane ? { lane: task.lane } : {}),
+    }] }));
+  };
+  // Moves a task without counting it as pushed (Big Picture drag)
+  const relocateTask = (task, from, to, lane) => {
+    if (from === to) { patchTask(from, task.id, { lane }); return; }
+    updateDay(from, day => ({ ...day, tasks: day.tasks.filter(t => t.id !== task.id) }));
+    updateDay(to, day => ({ ...day, tasks: [...day.tasks, { ...task, lane }] }));
+  };
+
+  const monthLanes = (ym) => (config.lanesByMonth || {})[ym] || [];
+  const weekLanes  = (monday, ym) => weeks[monday]?.lanes || monthLanes(ym || monthOf(addDays(monday, 3))).map(l => ({ id: l.id, name: l.name, target: "" }));
+  const laneName   = (id, date) => {
+    if (!id) return "";
+    const lane = (weeks[mondayOf(date)]?.lanes || []).find(l => l.id === id)
+      || monthLanes(monthOf(date)).find(l => l.id === id)
+      || Object.values(config.lanesByMonth || {}).flat().find(l => l.id === id);
+    return lane ? lane.name : id;
+  };
+
+  const routineFor = (d) => config.routine.filter(r => r.days?.[weekdayIx(d)] && (!r.start || r.start <= d) && (!r.end || d < r.end));
+  // Adds routine items as tasks on today and later days, renames unfinished
+  // ones after a Setup edit and removes unfinished ones that no longer apply.
+  // On today, an item the user deleted stays deleted (routineSeeded).
+  const syncRoutine = (dates) => {
+    [...new Set(dates)].filter(d => d >= today).forEach(d => {
+      const future = d > today;
+      const day = getDay(d);
+      const active = routineFor(d);
+      const byId = new Map(active.map(r => [r.id, r]));
+      const seeded = day.routineSeeded || [];
+      const present = new Set(day.tasks.filter(t => t.routineId).map(t => t.routineId));
+      const toAdd = active.filter(r => (future || !seeded.includes(r.id)) && !present.has(r.id));
+      const stale = day.tasks.filter(t => t.routineId && !t.done && !byId.has(t.routineId));
+      const renamed = day.tasks.filter(t => {
+        const r = t.routineId && !t.done && byId.get(t.routineId);
+        return r && (t.text !== r.label || t.area !== r.area);
+      });
+      const nextSeeded = [...new Set([...seeded.filter(id => byId.has(id)), ...toAdd.map(r => r.id)])];
+      if (!toAdd.length && !stale.length && !renamed.length && nextSeeded.length === seeded.length) return;
+      const staleIds = new Set(stale.map(t => t.id));
+      updateDay(d, cur => ({
+        ...cur,
+        tasks: [
+          ...cur.tasks.filter(t => !staleIds.has(t.id)).map(t => {
+            const r = t.routineId && !t.done && byId.get(t.routineId);
+            return r ? { ...t, text: r.label, area: r.area } : t;
+          }),
+          ...toAdd.map(r => ({ id: uid(), text: r.label, area: r.area, done: false, routineId: r.id })),
+        ],
+        routineSeeded: nextSeeded,
+      }));
+    });
+  };
+
+  // ── Ratings and the green chain ──
+  const yesterday  = addDays(today, -1);
+  const ratingOf   = (d) => getDay(d).rating || null;
+  const isAutoLost = (d) => !ratingOf(d) && d < yesterday; // yesterday can still be rated
+  const breaksChain = (d) => { const r = ratingOf(d); return r === "ok" || r === "lost" || (!r && isAutoLost(d)); };
+  const dwHours    = (d) => Number(config.deepWorkHours[weekdayIx(d)]) || 0;
+  const costOf     = (d) => {
+    if (d >= today) return 0;
+    const r = ratingOf(d);
+    return r === "won" || isOff(r) ? 0 : dwHours(d);
+  };
+
+  const { streak, best } = useMemo(() => {
+    let run = 0;
+    for (let d = ratingOf(today) === "won" ? today : yesterday, i = 0; i < 3000; i++, d = addDays(d, -1)) {
+      const r = ratingOf(d);
+      if (isOff(r)) continue;
+      if (r === "won") { run++; continue; }
+      if (!r && d === yesterday) continue;
+      break;
+    }
+    let first = today;
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(P + "days-")) { const start = k.slice((P + "days-").length) + "-01"; if (start < first) first = start; }
+      }
+    } catch { /* storage blocked */ }
+    let cur = 0, max = 0;
+    for (let d = first; d <= today; d = addDays(d, 1)) {
+      const r = ratingOf(d);
+      if (r === "won") { cur++; max = Math.max(max, cur); continue; }
+      if (isOff(r) || (!r && d >= yesterday)) continue;
+      cur = 0;
+    }
+    return { streak: run, best: Math.max(max, run) };
+  }, [store.rev, today]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // "5 in a row" on the last won day of a run of two or more
+  const chainBadge = (d) => {
+    if (ratingOf(d) !== "won") return "";
+    let next = addDays(d, 1);
+    while (next <= today && isOff(ratingOf(next))) next = addDays(next, 1);
+    if (next <= today && ratingOf(next) === "won") return "";
+    let n = 0;
+    for (let x = d, i = 0; i < 3000; i++, x = addDays(x, -1)) {
+      const r = ratingOf(x);
+      if (isOff(r)) continue;
+      if (r !== "won") break;
+      n++;
+    }
+    return n >= 2 ? `${n} in a row` : "";
+  };
+  // The first day that broke a running chain
+  const chainBroken = (d) => {
+    if (d >= today || !breaksChain(d)) return false;
+    let prev = addDays(d, -1);
+    for (let i = 0; i < 60 && isOff(ratingOf(prev)); i++) prev = addDays(prev, -1);
+    return ratingOf(prev) === "won";
+  };
+
+  const areaOf = (id) => areas.find(a => sameArea(a.id, id))
+    || { id, tag: AREA_TAGS[id] || String(id || "LIFE").slice(0, 4).toUpperCase(), name: id || "Life", target: "" };
+
+  // ── Scoreboard numbers and goals ──
+  const weekMetrics = (monday) => {
+    const days = Array.from({ length: 7 }, (_, i) => getDay(addDays(monday, i)));
+    return Object.fromEntries(config.metrics.map(m => {
+      const values = days.map(day => num(day.metrics?.[m.id]));
+      const logged = values.filter(v => v != null);
+      return [m.id, { values, total: logged.reduce((a, b) => a + b, 0), latest: logged.length ? logged[logged.length - 1] : null }];
+    }));
+  };
+  const metricForGoal = (goal, metric) => {
+    const [start, end] = quarterRange(goal.year, goal.q);
+    let sum = 0, last = null;
+    const from = metric.agg === "sum" ? start : addDays(today, -120);
+    const to   = metric.agg === "sum" ? end : today;
+    for (let d = from; d <= to && d <= today; d = addDays(d, 1)) {
+      const v = num(getDay(d).metrics?.[metric.id]);
+      if (v != null) { sum += v; last = v; }
+    }
+    return metric.agg === "sum" ? sum : last;
+  };
+  const goalProgress = (goal) => {
+    if (goal.target == null) return { pct: goal.status === "hit" ? 1 : null, text: null };
+    const metric = config.metrics.find(m => m.id === goal.metricId);
+    const current = metric ? metricForGoal(goal, metric) : goal.current;
+    const start = goal.start ?? 0;
+    return {
+      pct: current == null || goal.target === start ? null : clamp01((current - start) / (goal.target - start)),
+      current,
+      text: `${fmt(current)} / ${fmt(goal.target)}${goal.unit ? ` ${goal.unit}` : ""}`,
+    };
+  };
+  // A slipped goal lands in the quarter after its own, or the current one if that has passed
+  const nextQuarterFor = (goal) => {
+    const next = goal.q === 4 ? { year: goal.year + 1, q: 1 } : { year: goal.year, q: goal.q + 1 };
+    return quarterRange(next.year, next.q)[1] < today ? { year: Number(today.slice(0, 4)), q: quarterOf(today) } : next;
+  };
+  const patchGoal  = (id, patch) => setGoals(gs => gs.map(g => (g.id === id ? { ...g, ...patch } : g)));
+  const moveGoal   = (goal) => {
+    const to = nextQuarterFor(goal);
+    setGoals(gs => [...gs.map(g => (g.id === goal.id ? { ...g, status: "moved" } : g)), { ...goal, ...to, id: uid(), status: "open", slips: (goal.slips || 0) + 1 }]);
+  };
+  const deleteGoal = (id) => setGoals(gs => gs.filter(g => g.id !== id));
+
+  // ── Missions: one main mission and any number of side missions per year ──
+  // Until a year has its own, they come from the areas' year targets.
+  const defaultMission = () => {
+    const withTarget = areas.filter(a => a.target);
+    const main = withTarget.find(a => a.id === "business") || withTarget[0];
+    return {
+      main: main ? main.target : "",
+      mainDone: !!(main && main.hit),
+      side: withTarget.filter(a => a !== main).map(a => ({ id: `area-${a.id}`, text: a.target, area: a.id, done: !!a.hit })),
+    };
+  };
+  const missionFor = (year) => (config.missions || {})[year] || defaultMission();
+  const setMission = (year, patch) => {
+    const all = currentConfig().missions || {};
+    setConfig({ missions: { ...all, [year]: { ...(all[year] || missionFor(year)), ...patch } } });
+  };
+
+  return {
+    store, today, yesterday, signedIn, config, setConfig, areas, areaOf, routineMap,
+    goals, setGoals, patchGoal, moveGoal, deleteGoal, goalProgress, nextQuarterFor,
+    weeks, setWeek, months, setMonth, getDay, updateDay, patchTask, moveTask, relocateTask,
+    monthLanes, weekLanes, laneName, syncRoutine,
+    ratingOf, isAutoLost, dwHours, costOf, streak, best, chainBadge, chainBroken,
+    weekMetrics, missionFor, setMission,
+  };
+}
+
+// ─── Style helpers ────────────────────────────────────────────────────────────
+const btn = (kind = "outline", extra) => ({
+  minHeight: 40, padding: "0 16px", borderRadius: 999, fontSize: 14, fontWeight: 600, fontFamily: "inherit",
+  display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 8, whiteSpace: "nowrap", cursor: "pointer",
+  ...(kind === "ink"   ? { background: C.ink, color: C.white, border: `1.5px solid ${C.ink}` }
+    : kind === "ghost" ? { background: "transparent", color: C.ink, border: "1.5px solid transparent" }
+    : kind === "white" ? { background: C.white, color: C.ink, border: `1.5px solid ${C.white}` }
+    : { background: "transparent", color: C.ink, border: `1.5px solid ${C.ink}` }),
+  ...extra,
+});
+const field = (extra) => ({
+  minHeight: 44, padding: "0 12px", borderRadius: 10, border: `1px solid ${C.line2}`, background: C.white,
+  color: C.ink, fontSize: 16, fontFamily: "inherit", minWidth: 0, ...extra,
+});
+const linkBtn = (extra) => ({
+  padding: 0, border: 0, background: "none", color: C.greenText, fontSize: 13, fontWeight: 700,
+  cursor: "pointer", fontFamily: "inherit", textAlign: "left", ...extra,
+});
+const eyebrow = { fontSize: 12, fontWeight: 700, letterSpacing: ".06em", textTransform: "uppercase", color: C.muted };
+const h2      = { margin: 0, fontFamily: DISPLAY, fontSize: 24, fontWeight: 700, letterSpacing: "-.01em" };
+const disabled = (off) => (off ? { opacity: 0.45, cursor: "not-allowed" } : {});
+
+const CSS = `
+.wm, .wm * { box-sizing: border-box; }
+.wm button, .wm input, .wm select, .wm textarea { font-family: inherit; }
+.wm :focus-visible { outline: 2px solid ${C.ink}; outline-offset: 2px; }
+.wm-wrap { max-width: 1360px; margin: 0 auto; padding-inline: clamp(16px, 3vw, 40px); }
+.wm-sr { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.wm-hover:hover { filter: brightness(0.97); }
+.wm-sq:hover { box-shadow: inset 0 0 0 2px ${C.ink} !important; }
+.wm input[type=checkbox] { accent-color: ${C.ink}; }
+@media (prefers-reduced-motion: reduce) { .wm * { transition: none !important; } }
+`;
+
+// ─── Small UI pieces ──────────────────────────────────────────────────────────
+const Tag = ({ children, tone }) => (
+  <span style={{
+    fontSize: 10, fontWeight: 700, letterSpacing: ".04em", padding: "1px 7px", borderRadius: 999, whiteSpace: "nowrap",
+    lineHeight: "16px", flex: "0 0 auto", border: `1px solid ${tone === "green" ? C.mistLine : C.line2}`,
+    background: tone === "green" ? C.mist : C.white, color: tone === "green" ? C.greenText : C.ink2,
+  }}>{children}</span>
+);
+
+const XIcon = ({ size = 12, color = C.muted }) => (
+  <svg width={size} height={size} viewBox="0 0 14 14" aria-hidden="true">
+    <path d="M3 3l8 8M11 3l-8 8" stroke={color} strokeWidth="1.7" strokeLinecap="round" />
+  </svg>
+);
+
+const Chevron = ({ left }) => (
+  <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+    <path d={left ? "M10 3L5 8l5 5" : "M6 3l5 5-5 5"} fill="none" stroke={C.ink} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const IconBtn = ({ label, onClick, size = 32, children }) => (
+  <button type="button" aria-label={label} title={label} onClick={onClick}
+    style={{ width: size, height: size, border: 0, background: "transparent", borderRadius: 999, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, flex: "0 0 auto" }}>
+    {children || <XIcon />}
+  </button>
+);
+
+const StepBtn = ({ left, label, onClick }) => (
+  <button type="button" aria-label={label} onClick={onClick} className="wm-hover"
+    style={{ width: 40, height: 40, borderRadius: 999, border: `1px solid ${C.line2}`, background: C.white, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", padding: 0, flex: "0 0 auto" }}>
+    <Chevron left={left} />
+  </button>
+);
+
+const Swatch = ({ bg, size = 12 }) => (
+  <span aria-hidden="true" style={{ width: size, height: size, borderRadius: 4, background: bg, flex: "0 0 auto", display: "inline-block" }} />
+);
+
+const Bar = ({ pct, label, height = 8, track = C.line, fill = C.green }) => (
+  <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct * 100)}
+    style={{ flex: 1, height, borderRadius: height, background: track, overflow: "hidden" }}>
+    <div style={{ height: "100%", width: `${Math.round(pct * 100)}%`, background: fill, transition: "width .3s" }} />
+  </div>
+);
+
+function AddForm({ placeholder, onAdd, areas, defaultArea, label, lanes, compact }) {
+  const id = useId();
+  const [text, setText] = useState("");
+  const [area, setArea] = useState(defaultArea || areas?.[0]?.id);
+  const [lane, setLane] = useState("");
+  const h = compact ? 40 : 44;
   return (
-    <span onClick={() => setEditing(true)} style={{ cursor: "text", minWidth: 0, overflowWrap: "anywhere", ...style }}>
-      {value || <span style={{ color: t.dim }}>{placeholder}</span>}
-    </span>
+    <form onSubmit={(e) => { e.preventDefault(); const v = text.trim(); if (!v) return; onAdd(v, area, lane || null); setText(""); }}
+      style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+      {areas && (<>
+        <label htmlFor={id + "a"} className="wm-sr">Area</label>
+        <select id={id + "a"} value={area} onChange={(e) => setArea(e.target.value)} style={field({ minHeight: h, padding: "0 8px", fontSize: 13, fontWeight: 700 })}>
+          {areas.map(a => <option key={a.id} value={a.id}>{a.tag}</option>)}
+        </select>
+      </>)}
+      {lanes && lanes.length > 0 && (<>
+        <label htmlFor={id + "l"} className="wm-sr">Lane</label>
+        <select id={id + "l"} value={lane} onChange={(e) => setLane(e.target.value)} style={field({ minHeight: h, padding: "0 8px", fontSize: 13, fontWeight: 700, maxWidth: 150 })}>
+          <option value="">No lane</option>
+          {lanes.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
+        </select>
+      </>)}
+      <label htmlFor={id} className="wm-sr">{label || placeholder}</label>
+      <input id={id} value={text} onChange={(e) => setText(e.target.value)} placeholder={placeholder} style={field({ flex: "1 1 160px", minHeight: h })} />
+      <button type="submit" style={btn("ink", { minHeight: h })}>Add</button>
+    </form>
   );
 }
 
-// Keeps a local draft so "94." can be typed; commits on blur / Enter
-function NumberField({ value, onSave, t, placeholder = "—", width = 80 }) {
+// Number input that saves on blur or Enter
+function NumField({ value, onSave, style, placeholder, label, id }) {
   const [draft, setDraft] = useState(value ?? "");
   useEffect(() => { setDraft(value ?? ""); }, [value]);
-  const commit = () => { const v = num(draft); if (v !== (value ?? null)) onSave(v); };
   return (
-    <input
-      inputMode="decimal"
-      value={draft}
-      placeholder={placeholder}
-      onChange={e => setDraft(e.target.value.replace(",", "."))}
-      onBlur={commit}
-      onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
-      style={inputStyle(t, { width, textAlign: "right", padding: "6px 8px", fontVariantNumeric: "tabular-nums" })}
-    />
+    <input id={id} aria-label={label} inputMode="decimal" value={draft} placeholder={placeholder}
+      onChange={(e) => setDraft(e.target.value.replace(",", "."))}
+      onBlur={() => { const v = num(draft); if (v !== (value ?? null)) onSave(v); }}
+      onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+      style={style} />
   );
 }
 
-function NoteArea({ value, onChange, t, placeholder, rows = 3, style }) {
-  return (
-    <textarea
-      value={value || ""}
-      onChange={e => onChange(e.target.value)}
-      placeholder={placeholder}
-      rows={rows}
-      style={inputStyle(t, { width: "100%", resize: "vertical", lineHeight: 1.5, display: "block", ...style })}
-    />
-  );
+function useEscape(onClose) {
+  useEffect(() => {
+    const on = (e) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", on);
+    return () => document.removeEventListener("keydown", on);
+  }, [onClose]);
 }
 
-function AddRow({ t, placeholder, onAdd, areas, defaultArea }) {
-  const [text, setText] = useState("");
-  const [area, setArea] = useState(defaultArea);
-  const submit = () => { const v = text.trim(); if (!v) return; onAdd(v, area); setText(""); };
+// Phone-width layouts for the year grid and the month calendar
+function useNarrow(query = "(max-width: 720px)") {
+  const [narrow, setNarrow] = useState(() => !!window.matchMedia?.(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia?.(query);
+    if (!mq) return;
+    const on = () => setNarrow(mq.matches);
+    on();
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, [query]);
+  return narrow;
+}
+
+function Dialog({ label, onClose, children, width = 480 }) {
+  useEscape(onClose);
   return (
-    <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10 }}>
-      {areas && <AreaPicker value={area} areas={areas} onChange={setArea} />}
-      <input
-        value={text}
-        onChange={e => setText(e.target.value)}
-        onKeyDown={e => { if (e.key === "Enter") submit(); }}
-        placeholder={placeholder}
-        style={inputStyle(t, { flex: 1 })}
-      />
-      <button onClick={submit} style={btnStyle(t, "solid")}>Add</button>
+    <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      style={{ position: "fixed", inset: 0, background: "rgba(11,11,16,.45)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+      <div role="dialog" aria-modal="true" aria-label={label}
+        style={{ width: `min(${width}px, 100%)`, maxHeight: "calc(100vh - 32px)", overflowY: "auto", background: C.white, borderRadius: 18, padding: 24, display: "flex", flexDirection: "column", gap: 16, boxShadow: "0 24px 60px rgba(11,11,16,.28)" }}>
+        {children}
+      </div>
     </div>
   );
 }
 
-function RolledBadge({ rolled, t }) {
-  if (!rolled) return null;
-  const hot = rolled >= NAG_ROLLS;
+function Drawer({ label, onClose, children }) {
+  useEscape(onClose);
+  const closeRef = useRef(null);
+  useEffect(() => { closeRef.current?.focus(); }, []);
   return (
-    <span
-      title={hot ? `Pushed ${rolled} times — do it, shrink it, or drop it` : `Pushed ${rolled} time${rolled > 1 ? "s" : ""}`}
-      style={{
-        fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 10, flexShrink: 0,
-        color: hot ? "#ef4444" : t.sub, background: hot ? "#ef444420" : t.surface, border: `1px solid ${hot ? "#ef444455" : t.border}`,
-      }}
-    >↻{rolled}</span>
+    <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      style={{ position: "fixed", inset: 0, background: "rgba(11,11,16,.3)", zIndex: 1000, display: "flex", justifyContent: "flex-end" }}>
+      <aside role="dialog" aria-modal="true" aria-label={label}
+        style={{ position: "relative", width: "min(460px, 100%)", height: "100%", overflowY: "auto", background: C.white, boxShadow: "-16px 0 48px rgba(11,11,16,.2)", display: "flex", flexDirection: "column" }}>
+        <button ref={closeRef} type="button" onClick={onClose} aria-label="Close planner"
+          style={{ position: "absolute", top: 14, right: 14, width: 40, height: 40, borderRadius: 999, border: `1px solid ${C.line2}`, background: C.white, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, zIndex: 1 }}>
+          <XIcon size={14} color={C.ink} />
+        </button>
+        {children}
+      </aside>
+    </div>
   );
 }
 
-function Segmented({ t, options, value, onChange }) {
+const section = (extra) => ({ padding: "16px 22px", display: "flex", flexDirection: "column", gap: 10, borderBottom: `1px solid ${C.line}`, ...extra });
+
+// ─── Header ───────────────────────────────────────────────────────────────────
+function Header({ wm, view, setView }) {
+  const status = useSyncStatus(wm.signedIn);
+  const { today } = wm;
+  const year = Number(today.slice(0, 4));
+  const main = wm.missionFor(year).main;
+  const dot = status.tone === "ok" ? C.green : status.tone === "warn" ? C.danger : C.faint;
   return (
-    <div role="tablist" style={{ display: "flex", background: t.surface, border: `1px solid ${t.border}`, borderRadius: 10, padding: 3, gap: 2 }}>
-      {options.map(o => {
-        const active = o.id === value;
+    <header style={{ borderBottom: `1px solid ${C.line}`, background: C.white }}>
+      <div className="wm-wrap" style={{ paddingBlock: 12, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "10px 24px" }}>
+        <span style={{ fontFamily: DISPLAY, fontSize: 22, fontWeight: 700, letterSpacing: "-.01em" }}>
+          WAR MAP <span style={{ color: C.greenText }}>{year}</span>
+        </span>
+        <nav aria-label="War Map views" style={{ display: "flex", gap: 4, padding: 4, borderRadius: 999, background: C.wash }}>
+          {[["year", "Year"], ["month", "Month"], ["setup", "Setup"]].map(([k, name]) => {
+            const on = view === k;
+            return (
+              <button key={k} type="button" onClick={() => setView(k)} aria-current={on ? "page" : undefined}
+                style={{ minHeight: 40, padding: "0 18px", borderRadius: 999, border: 0, background: on ? C.ink : "transparent", color: on ? C.white : C.ink, fontSize: 14, fontWeight: 600, cursor: "pointer" }}>
+                {name}
+              </button>
+            );
+          })}
+        </nav>
+        <span style={{ display: "flex", alignItems: "center", gap: "6px 16px", flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <span role="status" aria-live="polite" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: status.tone === "warn" ? C.danger : C.muted }}>
+            <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 7, background: dot }} />{status.text}
+          </span>
+          <span style={{ fontFamily: DISPLAY, fontSize: 15, fontWeight: 500 }}>
+            {view === "month" && main ? `Main mission: ${main}` : `${longDate(today)} · Day ${dayOfYear(today)} / ${daysInYear(year)}`}
+          </span>
+        </span>
+      </div>
+    </header>
+  );
+}
+
+// ─── Year ─────────────────────────────────────────────────────────────────────
+function YearView({ wm, year, setYear, openDay, goSetup }) {
+  const thisYear = Number(wm.today.slice(0, 4));
+  const [reviewQ, setReviewQ] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const goal = editing && wm.goals.find(g => g.id === editing);
+  const go = (y) => { setYear(y); window.scrollTo(0, 0); };
+  return (<>
+    {year !== thisYear && (
+      <div style={{ background: C.ink, color: C.white }}>
+        <div className="wm-wrap" style={{ paddingBlock: 10, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <span style={{ fontSize: 14, fontWeight: 600 }}>You're looking at {year}. Nothing here changes {thisYear}.</span>
+          <button type="button" onClick={() => go(thisYear)} style={btn("white", { minHeight: 36 })}>Back to {thisYear}</button>
+        </div>
+      </div>
+    )}
+    <MissionsBand wm={wm} year={year} />
+    <main className="wm-wrap" style={{ paddingBlock: "40px 64px", display: "flex", flexDirection: "column", gap: 44 }}>
+      <WallPlanner wm={wm} year={year} setYear={setYear} openDay={openDay} onReview={setReviewQ} onEditGoal={setEditing} />
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(380px, 100%), 1fr))", gap: 40 }}>
+        <Rules wm={wm} goSetup={goSetup} />
+        <YearBefore wm={wm} year={year - 1} open={() => go(year - 1)} />
+      </div>
+    </main>
+    {reviewQ && <QuarterReview wm={wm} year={year} q={reviewQ} onClose={() => setReviewQ(null)} />}
+    {goal && <GoalDialog wm={wm} goal={goal} onClose={() => setEditing(null)} />}
+  </>);
+}
+
+function MissionsBand({ wm, year }) {
+  const m = wm.missionFor(year);
+  const side = m.side || [];
+  const done = side.filter(s => s.done).length;
+  const [editing, setEditing] = useState(false);
+  const [draftMain, setDraftMain] = useState("");
+  const [draftCreed, setDraftCreed] = useState("");
+  const [adding, setAdding] = useState(false);
+  const id = useId();
+  const startEdit = () => { setDraftMain(m.main || ""); setDraftCreed(wm.config.mission || ""); setEditing(true); };
+  const save = () => { wm.setMission(year, { main: draftMain.trim() }); wm.setConfig({ mission: draftCreed }); setEditing(false); };
+  const setSide = (next) => wm.setMission(year, { side: next });
+  return (
+    <section aria-label={`${year} missions`} style={{ background: C.green, color: C.ink }}>
+      <div className="wm-wrap" style={{ paddingBlock: "32px 40px", display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <span style={{ fontSize: 13, fontWeight: 700, letterSpacing: ".06em" }}>MAIN MISSION · {year}</span>
+          <span style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {editing ? (<>
+              <button type="button" onClick={save} style={btn("ink")}>Save</button>
+              <button type="button" onClick={() => setEditing(false)} style={btn("outline")}>Cancel</button>
+            </>) : (<>
+              <button type="button" onClick={startEdit} style={btn("ink")}>{m.main ? "Edit" : "Set it"}</button>
+              {m.main && (
+                <button type="button" aria-pressed={!!m.mainDone} onClick={() => wm.setMission(year, { mainDone: !m.mainDone })}
+                  style={btn(m.mainDone ? "white" : "outline")}>{m.mainDone ? "Hit ✓" : "Mark as hit"}</button>
+              )}
+            </>)}
+          </span>
+        </div>
+        {editing ? (<>
+          <label htmlFor={id + "m"} className="wm-sr">Main mission for {year}</label>
+          <input id={id + "m"} autoFocus value={draftMain} onChange={(e) => setDraftMain(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEditing(false); }}
+            placeholder={`The one thing that makes ${year} a win`}
+            style={field({ minHeight: 64, fontFamily: DISPLAY, fontSize: "clamp(24px, 3vw, 36px)", fontWeight: 700, border: `2px solid ${C.ink}` })} />
+          <label htmlFor={id + "c"} style={{ fontSize: 13, fontWeight: 700 }}>The line under it</label>
+          <textarea id={id + "c"} rows={2} value={draftCreed} onChange={(e) => setDraftCreed(e.target.value)}
+            placeholder="Why this year matters. Read it every morning."
+            style={field({ padding: "10px 12px", lineHeight: 1.5, resize: "vertical", border: `2px solid ${C.ink}` })} />
+        </>) : (<>
+          <h1 style={{ margin: 0, fontFamily: DISPLAY, fontSize: "clamp(34px, 4.6vw, 64px)", lineHeight: 1.02, fontWeight: 700, letterSpacing: "-.03em", textWrap: "balance", overflowWrap: "anywhere", opacity: m.main ? 1 : 0.6 }}>
+            {m.main || `The one thing that makes ${year} a win.`}
+          </h1>
+          {wm.config.mission && <p style={{ margin: 0, fontSize: 17, lineHeight: 1.5, maxWidth: 860 }}>{wm.config.mission}</p>}
+        </>)}
+
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginTop: 18 }}>
+          <h2 style={h2}>Side missions</h2>
+          {side.length > 0 && <span style={{ fontFamily: DISPLAY, fontSize: 16, fontWeight: 500 }}>{done} of {side.length} done</span>}
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(260px, 100%), 1fr))", gap: 14 }}>
+          {side.map(s => (
+            <SideMissionCard key={s.id} wm={wm} year={year} s={s}
+              onToggle={() => setSide(side.map(x => (x.id === s.id ? { ...x, done: !x.done } : x)))}
+              onRemove={() => setSide(side.filter(x => x.id !== s.id))} />
+          ))}
+          {adding ? (
+            <div style={{ background: C.white, borderRadius: 16, padding: "16px 18px", minHeight: 150, display: "flex", flexDirection: "column", justifyContent: "center", gap: 10 }}>
+              <AddForm placeholder="A side mission" label="New side mission" areas={[{ id: "", tag: "No area" }, ...wm.areas]} defaultArea=""
+                onAdd={(text, area) => { setSide([...side, { id: uid(), text, done: false, ...(area ? { area } : {}) }]); setAdding(false); }} />
+              <button type="button" onClick={() => setAdding(false)} style={linkBtn({ color: C.ink2, alignSelf: "flex-start" })}>Cancel</button>
+            </div>
+          ) : (
+            <button type="button" onClick={() => setAdding(true)} className="wm-hover"
+              style={{ border: "2px dashed rgba(11,11,16,.45)", borderRadius: 16, minHeight: 150, background: "transparent", fontSize: 16, fontWeight: 700, color: C.ink, cursor: "pointer" }}>
+              + Add a side mission
+            </button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function SideMissionCard({ wm, year, s, onToggle, onRemove }) {
+  const area = s.area ? wm.areaOf(s.area) : null;
+  const goals = area ? wm.goals.filter(g => g.year === year && sameArea(g.area, area.id) && g.status !== "moved") : [];
+  const hit = goals.filter(g => g.status === "hit").length;
+  const caption = area
+    ? (goals.length ? `${hit} of ${goals.length} quarter ${goals.length === 1 ? "goal" : "goals"} hit` : "No quarter goal is working on this yet")
+    : (s.done ? "Done" : "Tick it when it's done");
+  const pct = s.done ? 1 : goals.length ? hit / goals.length : 0;
+  return (
+    <div style={{ background: C.white, borderRadius: 16, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 10, minHeight: 150 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: ".04em", textTransform: "uppercase", color: C.greenText }}>{area ? area.name : "Side mission"}</span>
+        <span style={{ display: "flex", alignItems: "center", gap: 2 }}>
+          <input type="checkbox" aria-label={`Done: ${s.text}`} checked={!!s.done} onChange={onToggle} style={{ width: 22, height: 22, margin: 0 }} />
+          <IconBtn label={`Remove side mission: ${s.text}`} onClick={onRemove} />
+        </span>
+      </div>
+      <span style={{ fontFamily: DISPLAY, fontSize: "clamp(22px, 2.2vw, 30px)", lineHeight: 1.1, fontWeight: 700, letterSpacing: "-.02em", overflowWrap: "anywhere", color: s.done ? C.muted : C.ink, textDecoration: s.done ? "line-through" : "none" }}>{s.text}</span>
+      <span style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+        {(area || s.done) && <span style={{ display: "flex" }}><Bar pct={pct} label={`${s.text} progress`} track={C.mist} /></span>}
+        <span style={{ fontSize: 12, fontWeight: 600, color: C.ink2 }}>{caption}</span>
+      </span>
+    </div>
+  );
+}
+
+const GoalMark = ({ g, past }) => {
+  if (g.status === "hit") return (
+    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="8" fill={C.green} /><path d="M5.5 9.2l2.3 2.3 4.7-4.9" fill="none" stroke={C.ink} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>
+  );
+  if (g.status === "moved") return (
+    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.5" fill="none" stroke={C.faint} strokeWidth="1.5" /><path d="M5.5 9h7M10 6.5L12.5 9 10 11.5" fill="none" stroke={C.muted} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+  );
+  if (g.status === "missed") return (
+    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.5" fill="none" stroke={C.danger} strokeWidth="1.5" /><path d="M6.5 6.5l5 5M11.5 6.5l-5 5" stroke={C.danger} strokeWidth="1.5" strokeLinecap="round" /></svg>
+  );
+  return (
+    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7.5" fill="none" stroke={past ? C.muted : C.ink} strokeWidth="1.5" strokeDasharray={past ? "3 2.5" : undefined} /></svg>
+  );
+};
+
+function WallPlanner({ wm, year, setYear, openDay, onReview, onEditGoal }) {
+  const { today } = wm;
+  const narrow = useNarrow();
+  const counts = { won: 0, ok: 0, lost: 0, rest: 0, away: 0, unrated: 0 };
+  for (let d = `${year}-01-01`; d < today && d <= `${year}-12-31`; d = addDays(d, 1)) counts[wm.ratingOf(d) || "unrated"]++;
+  const key = [...RATINGS.map(r => ({ id: r.id, bg: r.bg, name: r.name })), { id: "unrated", bg: UNRATED_BG, name: "Not rated (counts as lost)" }];
+  const anyRated = Object.values(counts).some(Boolean);
+  return (
+    <section aria-label={`${year}, quarter by quarter`} style={{ display: "flex", flexDirection: "column" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12, paddingBottom: 14 }}>
+        <span style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <h2 style={{ ...h2, fontSize: 30, letterSpacing: "-.02em" }}>The year, quarter by quarter</h2>
+          <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <StepBtn left label="Previous year" onClick={() => setYear(year - 1)} />
+            <span style={{ fontFamily: DISPLAY, fontSize: 18, fontWeight: 700, minWidth: 48, textAlign: "center" }}>{year}</span>
+            <StepBtn label="Next year" onClick={() => setYear(year + 1)} />
+          </span>
+        </span>
+        <span style={{ fontSize: 13, color: C.muted }}>Weekends shaded. Each square fills with the day's rating. Tap one to open it.</span>
+      </div>
+      <div style={{ overflowX: narrow ? "visible" : "auto" }}>
+        <div style={{ minWidth: narrow ? 0 : 1180, borderTop: `2px solid ${C.ink}` }}>
+          {[1, 2, 3, 4].map(q => <QuarterRow key={`${year}-${q}`} wm={wm} year={year} q={q} narrow={narrow} openDay={openDay} onReview={onReview} onEditGoal={onEditGoal} />)}
+        </div>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 22px", paddingTop: 14, fontSize: 13, color: C.ink2 }}>
+        {key.map(k => (
+          <span key={k.id} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Swatch bg={k.bg} size={14} />{k.name}
+            {anyRated && <strong style={{ fontFamily: DISPLAY, fontVariantNumeric: "tabular-nums", color: C.ink }}>{counts[k.id]}</strong>}
+          </span>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function QuarterRow({ wm, year, q, narrow, openDay, onReview, onEditGoal }) {
+  const { today } = wm;
+  const [start, end] = quarterRange(year, q);
+  const isNow = start <= today && today <= end;
+  const isPast = end < today;
+  const goals = wm.goals.filter(g => g.year === year && g.q === q);
+  const hit = goals.filter(g => g.status === "hit").length;
+  const openPast = isPast ? goals.filter(g => g.status === "open").length : 0;
+  const status = isNow ? `NOW · ${daysBetween(today, end)} days left` : isPast ? `${hit} / ${goals.length} hit` : "Ahead";
+  const [adding, setAdding] = useState(null);
+  const [thesisOpen, setThesisOpen] = useState(false);
+  const noteKey = `${year}-Q${q}`;
+  const thesis = wm.config.quarterNotes?.[noteKey] || "";
+  const slots = Math.max(0, 3 - goals.length);
+  const addGoal = (title, area) => {
+    wm.setGoals(gs => [...gs, { id: uid(), year, q, area, title, status: "open", slips: 0, start: null, target: null, unit: "", current: null, metricId: null }]);
+    setAdding(null);
+  };
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: narrow ? "minmax(0, 1fr)" : "300px minmax(0, 1fr)", borderBottom: `2px solid ${C.ink}`, background: isNow ? C.mist : C.white }}>
+      <div style={{ padding: narrow ? "14px 0 10px" : "16px 18px 16px 0", borderRight: narrow ? 0 : `1px solid ${C.line2}`, display: "flex", flexDirection: "column", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+          <span style={{ fontFamily: DISPLAY, fontSize: 34, fontWeight: 700, letterSpacing: "-.03em", lineHeight: 1 }}>Q{q}</span>
+          <span style={{ fontSize: 12, fontWeight: 700, color: isNow ? C.greenText : C.muted }}>{status}</span>
+        </div>
+        {goals.map(g => {
+          const p = wm.goalProgress(g);
+          const closed = g.status !== "open";
+          return (
+            <button key={g.id} type="button" onClick={() => onEditGoal(g.id)} className="wm-hover"
+              style={{ display: "grid", gridTemplateColumns: "18px 1fr", gap: 8, alignItems: "start", padding: "6px 0", border: 0, borderBottom: `1px dotted ${C.faint}`, background: "transparent", textAlign: "left", cursor: "pointer", color: C.ink }}>
+              <GoalMark g={g} past={isPast} />
+              <span style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                <span style={{ fontSize: 14, fontWeight: 600, lineHeight: 1.3, color: closed ? C.muted : C.ink, overflowWrap: "anywhere" }}>{g.title || "Untitled goal"}</span>
+                <span style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 11, color: C.muted }}>
+                  <Tag>{wm.areaOf(g.area).tag}</Tag>
+                  {g.status === "hit" && <span style={{ fontWeight: 700, color: C.greenText }}>HIT</span>}
+                  {g.status === "missed" && <span style={{ fontWeight: 700, color: C.danger }}>MISSED</span>}
+                  {g.status === "moved" && <span style={{ fontWeight: 700 }}>MOVED ON</span>}
+                  {g.status === "open" && p.text && <span>{p.text}</span>}
+                  {g.slips > 0 && <span style={{ fontWeight: 700, color: C.ink }}>slipped ×{g.slips}</span>}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+        {Array.from({ length: slots }, (_, i) => goals.length + i + 1).map(n => (
+          adding === n ? (
+            <GoalQuickAdd key={n} wm={wm} q={q} onAdd={addGoal} onCancel={() => setAdding(null)} />
+          ) : (
+            <button key={n} type="button" onClick={() => setAdding(n)} aria-label={`Add a Q${q} goal`}
+              style={{ minHeight: 30, padding: 0, border: 0, borderBottom: `1px dotted ${C.faint}`, background: "transparent", textAlign: "left", fontSize: 14, color: C.muted, cursor: "pointer", display: "flex", alignItems: "flex-end" }}>
+              Goal {n}
+            </button>
+          )
+        ))}
+        {slots === 0 && (adding === "more"
+          ? <GoalQuickAdd wm={wm} q={q} onAdd={addGoal} onCancel={() => setAdding(null)} />
+          : <button type="button" onClick={() => setAdding("more")} style={linkBtn({ minHeight: 32 })}>+ Add a Q{q} goal</button>)}
+        {openPast > 0 && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 10px", marginTop: 4, background: C.wash, borderRadius: 10, fontSize: 13 }}>
+            <span><strong>{openPast} open.</strong> Call each one.</span>
+            <button type="button" onClick={() => onReview(q)} style={btn("ink", { minHeight: 32, padding: "0 12px", fontSize: 12 })}>Review</button>
+          </div>
+        )}
+        <div style={{ marginTop: 6 }}>
+          {thesisOpen ? (
+            <textarea aria-label={`Why Q${q} matters`} autoFocus rows={2} value={thesis} onBlur={() => setThesisOpen(false)}
+              onChange={(e) => wm.setConfig({ quarterNotes: { ...(wm.config.quarterNotes || {}), [noteKey]: e.target.value } })}
+              style={field({ width: "100%", padding: "8px 10px", fontSize: 14, lineHeight: 1.45, resize: "vertical" })} />
+          ) : (
+            <button type="button" onClick={() => setThesisOpen(true)}
+              style={linkBtn({ color: thesis ? C.ink2 : C.muted, fontWeight: thesis ? 500 : 600, fontSize: 13, lineHeight: 1.45, cursor: "text" })}>
+              {thesis || "Why this quarter matters, in a line"}
+            </button>
+          )}
+        </div>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", paddingBottom: narrow ? 12 : 0 }}>
+        {[0, 1, 2].map(i => <MonthRow key={i} wm={wm} year={year} m0={q * 3 - 3 + i} compact={narrow} openDay={openDay} />)}
+      </div>
+    </div>
+  );
+}
+
+function GoalQuickAdd({ wm, q, onAdd, onCancel }) {
+  const id = useId();
+  const [text, setText] = useState("");
+  const [area, setArea] = useState(wm.areas[0]?.id);
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); const v = text.trim(); if (v) onAdd(v, area); }} style={{ display: "flex", flexDirection: "column", gap: 6, padding: "4px 0" }}>
+      <div style={{ display: "flex", gap: 6 }}>
+        <label htmlFor={id + "a"} className="wm-sr">Area</label>
+        <select id={id + "a"} value={area} onChange={(e) => setArea(e.target.value)} style={field({ minHeight: 40, padding: "0 6px", fontSize: 12, fontWeight: 700 })}>
+          {wm.areas.map(a => <option key={a.id} value={a.id}>{a.tag}</option>)}
+        </select>
+        <label htmlFor={id} className="wm-sr">New Q{q} goal</label>
+        <input id={id} autoFocus value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}
+          placeholder={`A Q${q} goal`} style={field({ flex: 1, minHeight: 40 })} />
+      </div>
+      <span style={{ display: "flex", gap: 6 }}>
+        <button type="submit" style={btn("ink", { minHeight: 34, fontSize: 13 })}>Add</button>
+        <button type="button" onClick={onCancel} style={btn("ghost", { minHeight: 34, fontSize: 13 })}>Cancel</button>
+      </span>
+    </form>
+  );
+}
+
+function MonthRow({ wm, year, m0, compact, openDay }) {
+  const { today, yesterday } = wm;
+  const n = daysInMonth(year, m0);
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: `${compact ? 40 : 54}px repeat(31, minmax(0, 1fr))`, alignItems: "center", borderBottom: compact ? 0 : `1px solid ${C.line}`, minHeight: compact ? 24 : 44, flex: 1 }}>
+      <span style={{ paddingLeft: compact ? 0 : 12, fontSize: compact ? 11 : 12, fontWeight: 700, letterSpacing: ".06em" }}>{MON3[m0].toUpperCase()}</span>
+      {Array.from({ length: 31 }, (_, i) => {
+        if (i >= n) return <span key={i} />;
+        const d = `${year}-${pad(m0 + 1)}-${pad(i + 1)}`;
+        const weekend = weekdayIx(d) >= 5;
+        const r = d <= today ? wm.ratingOf(d) : null;
+        const isToday = d === today;
+        const unrated = !r && d < yesterday;
+        const bg = r ? RATING[r].bg : unrated ? UNRATED_BG : isToday ? C.white : weekend ? C.wash : "transparent";
+        const state = isToday ? "Today" : r ? RATING[r].name : unrated ? "Not rated" : "";
         return (
-          <button
-            key={o.id}
-            role="tab"
-            aria-selected={active}
-            onClick={() => onChange(o.id)}
-            style={{
-              background: active ? t.card : "transparent", color: active ? t.text : t.sub,
-              border: active ? `1px solid ${t.border}` : "1px solid transparent", borderRadius: 7,
-              padding: "6px 12px", fontSize: 12, fontWeight: active ? 700 : 500, cursor: "pointer", fontFamily: "inherit",
-            }}
-          >{o.label}</button>
+          <button key={i} type="button" className="wm-sq" onClick={() => openDay(d)} title={`${shortDate(d)}${state ? ` · ${state}` : ""}`}
+            aria-label={`Open ${longDate(d)}${state ? `, ${state.toLowerCase()}` : ""}`}
+            style={{ height: compact ? 18 : 34, margin: compact ? "0 0.5px" : "0 1px", padding: 0, border: 0, borderRadius: compact ? 2 : 5, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: isToday ? 700 : 500, fontVariantNumeric: "tabular-nums", background: compact && bg === "transparent" ? C.wash2 : bg, color: r ? RATING[r].fg : C.ink2, boxShadow: isToday ? `inset 0 0 0 2px ${C.green}` : "none" }}>
+            {compact ? "" : i + 1}
+          </button>
         );
       })}
     </div>
   );
 }
 
-function NavRow({ t, label, sub, onPrev, onNext, right }) {
+function GoalDialog({ wm, goal: g, onClose }) {
+  const id = useId();
+  const next = wm.nextQuarterFor(g);
+  const small = { minHeight: 36, padding: "0 12px", fontSize: 13 };
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
-      <button onClick={onPrev} aria-label="Previous" style={btnStyle(t, "ghost", { padding: "6px 11px" })}>‹</button>
-      <div style={{ minWidth: 0 }}>
-        <div style={{ fontSize: 20, fontWeight: 800, letterSpacing: -0.4, color: t.text }}>{label}</div>
-        {sub && <div style={{ fontSize: 11, color: t.sub, marginTop: 1 }}>{sub}</div>}
+    <Dialog label="Edit goal" onClose={onClose}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <span style={eyebrow}>Q{g.q} {g.year} goal</span>
+        <IconBtn label="Close" size={40} onClick={onClose}><XIcon size={14} color={C.ink} /></IconBtn>
       </div>
-      <button onClick={onNext} aria-label="Next" style={btnStyle(t, "ghost", { padding: "6px 11px" })}>›</button>
-      <div style={{ flex: 1 }} />
-      {right}
+      <label htmlFor={id + "t"} className="wm-sr">Goal title</label>
+      <input id={id + "t"} value={g.title} onChange={(e) => wm.patchGoal(g.id, { title: e.target.value })} style={field({ fontFamily: DISPLAY, fontSize: 20, fontWeight: 700 })} />
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        {[["open", "Open"], ["hit", "Hit"], ["missed", "Missed"]].map(([s, name]) => (
+          <button key={s} type="button" aria-pressed={g.status === s} onClick={() => wm.patchGoal(g.id, { status: s })} style={btn(g.status === s ? "ink" : "outline", small)}>{name}</button>
+        ))}
+        {g.status !== "moved" && (
+          <button type="button" onClick={() => { wm.moveGoal(g); onClose(); }} style={btn("outline", small)}>
+            Move to Q{next.q}{next.year !== g.year ? ` ${next.year}` : ""}
+          </button>
+        )}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 14, color: C.ink2 }}>
+        <label htmlFor={id + "a"}>Area</label>
+        <select id={id + "a"} value={wm.areaOf(g.area).id} onChange={(e) => wm.patchGoal(g.id, { area: e.target.value })} style={field({ minHeight: 40, padding: "0 8px", fontSize: 14 })}>
+          {wm.areas.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+        </select>
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 14, color: C.ink2 }}>
+        <span>From</span>
+        <NumField label="Start value" value={g.start} placeholder="0" onSave={(v) => wm.patchGoal(g.id, { start: v })} style={field({ width: 80, minHeight: 40 })} />
+        <span>to</span>
+        <NumField label="Target value" value={g.target} placeholder="target" onSave={(v) => wm.patchGoal(g.id, { target: v })} style={field({ width: 90, minHeight: 40 })} />
+        <input aria-label="Unit" value={g.unit || ""} placeholder="unit" onChange={(e) => wm.patchGoal(g.id, { unit: e.target.value })} style={field({ width: 80, minHeight: 40 })} />
+      </div>
+      {g.target != null && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 14, color: C.ink2 }}>
+          <select aria-label="Progress source" value={g.metricId || ""} onChange={(e) => wm.patchGoal(g.id, { metricId: e.target.value || null })} style={field({ minHeight: 40, padding: "0 8px", fontSize: 14 })}>
+            <option value="">Update by hand</option>
+            {wm.config.metrics.map(m => <option key={m.id} value={m.id}>Auto from {m.label}</option>)}
+          </select>
+          {!g.metricId && (<>
+            <span>now</span>
+            <NumField label="Current value" value={g.current} onSave={(v) => wm.patchGoal(g.id, { current: v })} style={field({ width: 90, minHeight: 40 })} />
+          </>)}
+          {wm.goalProgress(g).text && <span style={{ fontWeight: 600, color: C.ink }}>{wm.goalProgress(g).text}</span>}
+        </div>
+      )}
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, borderTop: `1px solid ${C.line}`, paddingTop: 14 }}>
+        <button type="button" onClick={() => { wm.deleteGoal(g.id); onClose(); }} style={btn("outline", { ...small, color: C.danger, borderColor: C.line2 })}>Delete goal</button>
+        <button type="button" onClick={onClose} style={btn("ink", small)}>Done</button>
+      </div>
+    </Dialog>
+  );
+}
+
+function QuarterReview({ wm, year, q, onClose }) {
+  const open = wm.goals.filter(g => g.year === year && g.q === q && g.status === "open");
+  const [total] = useState(open.length);
+  const firstRef = useRef(null);
+  const cur = open[0];
+  useEffect(() => { firstRef.current?.focus(); }, [cur?.id]);
+  const next = cur ? wm.nextQuarterFor(cur) : null;
+  return (
+    <Dialog label={`Review Q${q} goals`} onClose={onClose} width={460}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <span style={eyebrow}>Q{q} review{cur ? ` · ${total - open.length + 1} of ${total}` : ""}</span>
+        <IconBtn label="Close review" size={40} onClick={onClose}><XIcon size={14} color={C.ink} /></IconBtn>
+      </div>
+      {cur ? (<>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start" }}>
+          <Tag>{wm.areaOf(cur.area).tag}</Tag>
+          <h2 style={{ ...h2, fontSize: 28, lineHeight: 1.1, textWrap: "balance" }}>{cur.title || "Untitled goal"}</h2>
+          {wm.goalProgress(cur).text && <span style={{ fontSize: 13, color: C.muted }}>{wm.goalProgress(cur).text}</span>}
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: 8 }}>
+          <button ref={firstRef} type="button" onClick={() => wm.patchGoal(cur.id, { status: "hit" })} style={btn("ink", { minHeight: 48 })}>Hit</button>
+          <button type="button" onClick={() => wm.patchGoal(cur.id, { status: "missed" })} style={btn("outline", { minHeight: 48 })}>Missed</button>
+          <button type="button" onClick={() => wm.moveGoal(cur)} style={btn("outline", { minHeight: 48 })}>Move to Q{next.q}</button>
+        </div>
+      </>) : (<>
+        <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5 }}>Every Q{q} goal has a verdict.</p>
+        <button ref={firstRef} type="button" onClick={onClose} style={btn("ink", { minHeight: 44 })}>Done</button>
+      </>)}
+    </Dialog>
+  );
+}
+
+function Rules({ wm, goSetup }) {
+  const rules = wm.config.rules;
+  return (
+    <section>
+      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12, marginBottom: 10 }}>
+        <h2 style={h2}>Rules</h2>
+        <button type="button" onClick={() => goSetup("rules")} style={linkBtn({ minHeight: 32 })}>Edit</button>
+      </div>
+      {rules.length === 0 && <span style={{ fontSize: 14, color: C.muted }}>Non-negotiables. Add them in Setup.</span>}
+      <ol style={{ listStyle: "none", margin: 0, padding: 0 }}>
+        {rules.map((r, i) => (
+          <li key={i} style={{ display: "grid", gridTemplateColumns: "34px 1fr", padding: "10px 0", borderTop: `1px solid ${C.line}`, fontSize: 16 }}>
+            <span style={{ fontFamily: DISPLAY, fontSize: 17, fontWeight: 700, color: C.greenText }}>{i + 1}</span>
+            <span style={{ overflowWrap: "anywhere" }}>{r}</span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+// A short look back at the year before the one on screen, if it was tracked
+function YearBefore({ wm, year, open }) {
+  const perMonth = Array(12).fill(0);
+  let won = 0, rated = 0;
+  for (let d = `${year}-01-01`; d <= `${year}-12-31` && d < wm.today; d = addDays(d, 1)) {
+    const r = wm.ratingOf(d);
+    if (!r) continue;
+    rated++;
+    if (r === "won") { won++; perMonth[Number(d.slice(5, 7)) - 1]++; }
+  }
+  if (!rated) return <span />;
+  const bestM = perMonth.indexOf(Math.max(...perMonth));
+  return (
+    <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <h2 style={h2}>Last year</h2>
+      <p style={{ margin: 0, fontSize: 16, lineHeight: 1.55, color: C.ink2 }}>
+        {year} had {won} won {won === 1 ? "day" : "days"} out of {rated} rated.
+        {won > 0 && ` The best month was ${MONTHS[bestM]}, with ${perMonth[bestM]}.`}
+      </p>
+      <div aria-hidden="true" style={{ display: "grid", gridTemplateColumns: "repeat(12, 1fr)", gap: 4, alignItems: "end", height: 64 }}>
+        {perMonth.map((n, i) => (
+          <span key={i} title={`${MONTHS[i]}: ${n} won`} style={{ height: `${Math.max(4, (n / Math.max(1, ...perMonth)) * 100)}%`, background: n ? C.green : C.line, borderRadius: 3 }} />
+        ))}
+      </div>
+      <button type="button" onClick={open} style={linkBtn({ fontSize: 15, minHeight: 32 })}>Open the {year} planner</button>
+    </section>
+  );
+}
+
+// ─── Month ────────────────────────────────────────────────────────────────────
+function MonthView({ wm, date, setDate, sel, setSel, synced }) {
+  const { today } = wm;
+  const y = Number(date.slice(0, 4));
+  const m0 = Number(date.slice(5, 7)) - 1;
+  const ym = monthOf(date);
+  const n = daysInMonth(y, m0);
+  const last = `${ym}-${pad(n)}`;
+  const monthDays = Array.from({ length: n }, (_, i) => `${ym}-${pad(i + 1)}`);
+  const weeks = [];
+  for (let mon = mondayOf(`${ym}-01`); mon <= last; mon = addDays(mon, 7)) weeks.push(Array.from({ length: 7 }, (_, i) => addDays(mon, i)));
+
+  useEffect(() => {
+    if (synced) wm.syncRoutine([...weeks.flat(), today]);
+  }, [ym, wm.store.rev, today, synced]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const [tab, setTabState] = useState(() => (readLocal(TAB_KEY) === "bigpicture" ? "bigpicture" : "calendar"));
+  const setTab = (t) => { setTabState(t); writeLocal(TAB_KEY, t); };
+  useEffect(() => { if (sel && tab === "bigpicture") setTab("calendar"); }, [sel]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const mondays = weeks.map(w => w[0]);
+  const [pickedMonday, setPickedMonday] = useState(null);
+  const monday = pickedMonday && mondays.includes(pickedMonday) ? pickedMonday : mondays.includes(mondayOf(today)) ? mondayOf(today) : mondays[0];
+  const stepWeek = (dir) => {
+    const next = addDays(monday, 7 * dir);
+    if (!mondays.includes(next)) setDate(addDays(next, 3));
+    setPickedMonday(next);
+  };
+
+  const won = monthDays.filter(d => wm.ratingOf(d) === "won");
+  const hoursPlanned = monthDays.reduce((s, d) => s + wm.dwHours(d), 0);
+  const hoursBanked  = won.reduce((s, d) => s + wm.dwHours(d), 0);
+  const month = { ...EMPTY_MONTH, ...(wm.months[ym] || {}) };
+  const isThisMonth = monthOf(today) === ym;
+
+  const Stat = ({ big, small }) => (
+    <span style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
+      <strong style={{ fontFamily: DISPLAY, fontSize: 26, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>{big}</strong>
+      <span style={{ fontSize: 13, color: C.ink2 }}>{small}</span>
+    </span>
+  );
+
+  return (
+    <main className="wm-wrap" style={{ paddingBlock: "28px 64px", display: "flex", flexDirection: "column", gap: 18 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", justifyContent: "space-between", gap: "12px 24px", borderBottom: `2px solid ${C.ink}`, paddingBottom: 14 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <StepBtn left label="Previous month" onClick={() => setDate(toKey(new Date(y, m0 - 1, 1)))} />
+          <h1 style={{ margin: 0, fontFamily: DISPLAY, fontSize: "clamp(40px, 6vw, 72px)", lineHeight: 0.95, fontWeight: 700, letterSpacing: "-.04em" }}>
+            {MONTHS[m0]} <span style={{ color: C.faint }}>{y}</span>
+          </h1>
+          <StepBtn label="Next month" onClick={() => setDate(toKey(new Date(y, m0 + 1, 1)))} />
+          {!isThisMonth && <button type="button" onClick={() => setDate(today)} style={btn("outline")}>This month</button>}
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px" }}>
+          <Stat big={won.length} small={`of ${n} days won`} />
+          <Stat big={fmt(hoursBanked)} small={`of ${fmt(hoursPlanned)} business hours`} />
+          <Stat big={wm.streak} small={`day chain · best ${wm.best}`} />
+        </div>
+      </div>
+
+      <TodayBar wm={wm} onOpen={() => { setDate(today); setSel({ k: "d", v: today }); }} />
+
+      <div role="tablist" aria-label="Month pages" style={{ alignSelf: "flex-start", display: "flex", gap: 4, padding: 4, borderRadius: 999, background: C.wash }}>
+        {[["calendar", "Calendar"], ["bigpicture", "Big picture"]].map(([k, name]) => {
+          const on = tab === k;
+          return (
+            <button key={k} type="button" role="tab" aria-selected={on} onClick={() => { setTab(k); setSel(null); }}
+              style={{ minHeight: 40, padding: "0 18px", borderRadius: 999, border: 0, background: on ? C.ink : "transparent", color: on ? C.white : C.ink, fontSize: 14, fontWeight: 600, cursor: "pointer" }}>
+              {name}
+            </button>
+          );
+        })}
+      </div>
+
+      {tab === "bigpicture" ? (
+        <BigPicture wm={wm} ym={ym} monday={monday} mondays={mondays} pickMonday={setPickedMonday} stepWeek={stepWeek} />
+      ) : (<>
+        <Calendar wm={wm} ym={ym} weeks={weeks} sel={sel} setSel={setSel} />
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(380px, 100%), 1fr))", gap: 40, marginTop: 18 }}>
+          <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
+              <h2 style={h2}>Main objectives</h2>
+              {month.objectives.length > 0 && <span style={{ fontSize: 13, color: C.muted }}>{month.objectives.filter(o => o.done).length} / {month.objectives.length}</span>}
+            </div>
+            <span style={{ fontSize: 13, color: C.ink2 }}>What must be true by {n} {MONTHS[m0]}?</span>
+            <div>
+              {month.objectives.map(o => (
+                <div key={o.id} style={{ display: "grid", gridTemplateColumns: "22px 1fr 32px", gap: 8, alignItems: "center", minHeight: 44, borderBottom: `1px solid ${C.line}` }}>
+                  <input type="checkbox" aria-label={`Done: ${o.text}`} checked={!!o.done} style={{ width: 18, height: 18, margin: 0 }}
+                    onChange={() => wm.setMonth(ym, mo => ({ ...mo, objectives: mo.objectives.map(x => (x.id === o.id ? { ...x, done: !x.done } : x)) }))} />
+                  <span style={{ fontSize: 15, fontWeight: 600, lineHeight: 1.35, color: o.done ? C.muted : C.ink, textDecoration: o.done ? "line-through" : "none", overflowWrap: "anywhere" }}>{o.text}</span>
+                  <IconBtn label={`Remove objective: ${o.text}`} onClick={() => wm.setMonth(ym, mo => ({ ...mo, objectives: mo.objectives.filter(x => x.id !== o.id) }))} />
+                </div>
+              ))}
+            </div>
+            <AddForm placeholder="Add an objective" label="New objective"
+              onAdd={(text) => wm.setMonth(ym, mo => ({ ...mo, objectives: [...mo.objectives, { id: uid(), text, done: false }] }))} />
+          </section>
+          <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <label htmlFor="wm-lessons" style={h2}>Notes</label>
+            <span style={{ fontSize: 13, color: C.ink2 }}>What did this month teach you?</span>
+            <textarea id="wm-lessons" rows={6} value={month.notes || ""} onChange={(e) => wm.setMonth(ym, mo => ({ ...mo, notes: e.target.value }))}
+              style={field({ padding: "10px 14px", lineHeight: 1.5, resize: "vertical" })} />
+          </section>
+        </div>
+      </>)}
+
+      {sel && (
+        <Drawer key={`${sel.k}-${sel.v}`} label={sel.k === "d" ? `Plan ${longDate(sel.v)}` : `Plan week ${isoWeek(sel.v)}`} onClose={() => setSel(null)}>
+          {sel.k === "d" ? <DayPanel wm={wm} d={sel.v} /> : <WeekPanel wm={wm} monday={sel.v} />}
+        </Drawer>
+      )}
+    </main>
+  );
+}
+
+function TodayBar({ wm, onOpen }) {
+  const day = wm.getDay(wm.today);
+  const live = day.tasks.filter(isLive);
+  const done = live.filter(t => t.done).length;
+  const won = day.rating === "won";
+  return (
+    <section aria-label="Today" style={{ background: C.green, color: C.ink, borderRadius: 16, padding: "12px 12px 12px 22px", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px 20px" }}>
+      <span style={{ fontFamily: DISPLAY, fontSize: 22, fontWeight: 700, letterSpacing: "-.01em" }}>
+        Today · {live.length ? `${won ? "won · " : ""}${done} of ${live.length} done` : "nothing planned yet"}
+      </span>
+      {live.length > 0 && (
+        <span style={{ flex: "1 1 200px", display: "flex" }}>
+          <Bar pct={done / live.length} label="Today's tasks done" height={10} track="rgba(255,255,255,.45)" fill={C.ink} />
+        </span>
+      )}
+      <button type="button" onClick={onOpen} style={btn("ink", { marginLeft: "auto" })}>Open today</button>
+    </section>
+  );
+}
+
+function Calendar({ wm, ym, weeks, sel, setSel }) {
+  const { today } = wm;
+  const narrow = useNarrow();
+  const [multi, setMulti] = useState(false);
+  const [picked, setPicked] = useState({});
+  const pickedDays = Object.keys(picked);
+  const anyFuture = pickedDays.some(d => d > today);
+  const applyRating = (r) => { pickedDays.forEach(d => wm.updateDay(d, day => ({ ...day, rating: r }))); setMulti(false); setPicked({}); };
+  const onDay = (d) => {
+    if (!multi) { setSel({ k: "d", v: d }); return; }
+    setPicked(p => { const next = { ...p }; if (next[d]) delete next[d]; else next[d] = true; return next; });
+  };
+  const cols = "repeat(7, minmax(0, 1fr)) 200px";
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {multi ? (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, padding: "10px 12px", borderRadius: 14, background: C.ink, color: C.white }}>
+          <span role="status" style={{ fontSize: 14, fontWeight: 700, padding: "0 4px", minWidth: 130 }}>
+            {pickedDays.length === 0 ? "Tap the days to mark" : `${pickedDays.length} ${pickedDays.length === 1 ? "day" : "days"} selected`}
+          </span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, flex: 1 }}>
+            {["away", "rest", "won", "ok", "lost"].map(r => {
+              const off = pickedDays.length === 0 || (!isOff(r) && anyFuture);
+              return (
+                <button key={r} type="button" disabled={off} onClick={() => applyRating(r)} style={btn("white", { minHeight: 36, fontSize: 13, ...disabled(off) })}>
+                  <Swatch bg={RATING[r].bg} />{RATING[r].short}
+                </button>
+              );
+            })}
+            <button type="button" disabled={!pickedDays.length} onClick={() => applyRating(null)}
+              style={btn("outline", { minHeight: 36, fontSize: 13, color: C.white, borderColor: "rgba(255,255,255,.5)", ...disabled(!pickedDays.length) })}>Clear rating</button>
+          </div>
+          <button type="button" onClick={() => { setMulti(false); setPicked({}); }} style={btn("white", { minHeight: 36 })}>Done</button>
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <span style={{ fontSize: 13, color: C.ink2 }}>Tap a day to plan it, or a week to set its goals.</span>
+          <button type="button" onClick={() => { setMulti(true); setPicked({}); setSel(null); }} style={btn("outline", { minHeight: 36, fontSize: 13 })}>Rate several days</button>
+        </div>
+      )}
+      {narrow ? (
+        <div style={{ borderTop: `1px solid ${C.ink}` }}>
+          {weeks.map(days => {
+            const mon = days[0];
+            const week = { ...EMPTY_WEEK, ...(wm.weeks[mon] || {}) };
+            const own = week.targets.filter(t => !t.carried);
+            return (
+              <div key={mon}>
+                <button type="button" onClick={() => { if (!multi) setSel({ k: "w", v: mon }); }} aria-label={`Plan week ${isoWeek(mon)}`}
+                  style={{ width: "100%", minHeight: 48, padding: "10px 4px", border: 0, borderBottom: `1px solid ${C.line}`, background: C.wash, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, cursor: "pointer", color: C.ink, textAlign: "left" }}>
+                  <span style={{ fontFamily: DISPLAY, fontSize: 16, fontWeight: 700 }}>Week {isoWeek(mon)}{mondayOf(today) === mon ? " · now" : ""}</span>
+                  <span style={{ fontSize: 12, fontWeight: 700, color: C.greenText }}>{own.length ? `${own.filter(t => t.done).length} / ${own.length} week goals` : "+ Week goal"}</span>
+                </button>
+                {days.filter(d => monthOf(d) === ym).map(d => (
+                  <DayRow key={d} wm={wm} d={d} selected={!multi && sel?.k === "d" && sel.v === d} picked={multi && !!picked[d]} onClick={() => onDay(d)} />
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+      <div style={{ overflowX: "auto" }}>
+        <div style={{ minWidth: 980 }}>
+          <div style={{ display: "grid", gridTemplateColumns: cols, borderBottom: `1px solid ${C.ink}` }}>
+            {WEEKDAYS.map(w => <span key={w} style={{ padding: "8px 6px", fontSize: 12, fontWeight: 600 }}>{w}</span>)}
+            <span style={{ padding: "8px 6px", fontSize: 12, fontWeight: 700, color: C.greenText }}>Weekly goals</span>
+          </div>
+          {weeks.map(days => {
+            const mon = days[0];
+            return (
+              <div key={mon} style={{ display: "grid", gridTemplateColumns: cols, borderBottom: `1px solid ${C.line}` }}>
+                {days.map(d => (
+                  <DayCell key={d} wm={wm} d={d} out={monthOf(d) !== ym}
+                    selected={!multi && sel?.k === "d" && sel.v === d} picked={multi && !!picked[d]} onClick={() => onDay(d)} />
+                ))}
+                <WeekCell wm={wm} monday={mon} selected={!multi && sel?.k === "w" && sel.v === mon} onClick={() => { if (!multi) setSel({ k: "w", v: mon }); }} />
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      )}
     </div>
   );
 }
 
-// ─── Day view ─────────────────────────────────────────────────────────────────
-function DayView({ wm, date, setDate }) {
-  const { t, areas, config } = wm;
-  const day     = wm.getDay(date);
-  const routine = wm.routineFor(date);
-  const stats   = dayStats(day, routine);
-  const isToday = date === wm.today;
-  // Don't call a day lost at 7am: only suggest once something is done or the day is over
-  const suggested = !day.rating && (date < wm.today || stats.done > 0) ? suggestRating(stats.pct) : null;
-  const monday  = mondayOf(date);
+// One day as a row, for phone widths
+function DayRow({ wm, d, selected, picked, onClick }) {
+  const day = wm.getDay(d);
+  const r = day.rating;
+  const autoLost = wm.isAutoLost(d);
+  const isToday = d === wm.today;
+  const live = day.tasks.filter(isLive);
+  const doneN = live.filter(t => t.done).length;
+  const rank = (t) => (!t.routineId ? 0 : (wm.routineMap.get(t.routineId)?.days || []).every(Boolean) ? 2 : 1);
+  const shown = [...live].sort((a, b) => rank(a) - rank(b)).slice(0, 2);
+  const state = r ? RATING[r].name : autoLost ? "not rated, counts as lost" : "";
+  return (
+    <button type="button" onClick={onClick} aria-pressed={picked || undefined}
+      aria-label={`Plan ${longDate(d)}${isToday ? ", today" : ""}${state ? `, ${state.toLowerCase()}` : ""}${live.length ? `, ${doneN} of ${live.length} done` : ""}`}
+      style={{ position: "relative", width: "100%", display: "grid", gridTemplateColumns: "48px minmax(0, 1fr) auto", gap: 10, alignItems: "center", padding: "10px 4px 10px 12px", border: 0, borderBottom: `1px solid ${C.line}`, textAlign: "left", cursor: "pointer", color: C.ink,
+        background: picked ? "#DCEFE4" : selected || isToday ? C.mist : C.white, boxShadow: picked || selected ? `inset 0 0 0 2px ${C.ink}` : isToday ? `inset 0 0 0 2px ${C.green}` : "none" }}>
+      {(r || autoLost) && <span aria-hidden="true" style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 5, background: r ? RATING[r].bg : AUTO_LOST }} />}
+      <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
+        <span style={{ fontFamily: DISPLAY, fontSize: 22, fontWeight: 700, lineHeight: 1 }}>{fromKey(d).getDate()}</span>
+        <span style={{ fontSize: 11, fontWeight: 600, color: C.muted }}>{WEEKDAYS[weekdayIx(d)].slice(0, 3)}</span>
+      </span>
+      <span style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+        {shown.length === 0 && <span style={{ fontSize: 13, color: C.muted }}>Nothing planned</span>}
+        {shown.map(t => (
+          <span key={t.id} style={{ borderLeft: `3px solid ${t.done ? C.mistLine : C.green}`, paddingLeft: 6, fontSize: 13, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", color: t.done ? C.muted : C.ink, textDecoration: t.done ? "line-through" : "none" }}>{t.text}</span>
+        ))}
+        {live.length > shown.length && <span style={{ fontSize: 11, color: C.muted, paddingLeft: 9 }}>+{live.length - shown.length} more</span>}
+      </span>
+      <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+        {isToday && <span style={{ fontSize: 11, fontWeight: 700, color: C.greenText }}>Today</span>}
+        {r && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 999, background: RATING[r].bg, color: RATING[r].fg }}>{RATING[r].short}</span>}
+        {autoLost && <span style={{ fontSize: 10, fontWeight: 700, color: C.danger }}>Not rated</span>}
+        {live.length > 0 && <span style={{ fontSize: 12, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>{doneN} / {live.length}</span>}
+      </span>
+    </button>
+  );
+}
 
-  const update     = (fn) => wm.updateDay(date, fn);
-  const patchTask  = (id, patch) => update(d => ({ ...d, tasks: d.tasks.map(x => (x.id === id ? { ...x, ...patch } : x)) }));
-  const deleteTask = (id) => update(d => ({ ...d, tasks: d.tasks.filter(x => x.id !== id) }));
-  const addTask    = (text, area) => update(d => ({ ...d, tasks: [...d.tasks, { id: uid(), text, area, done: false }] }));
+function DayCell({ wm, d, out, selected, picked, onClick }) {
+  const { today, yesterday } = wm;
+  const date = fromKey(d).getDate();
+  const base = { minHeight: 132, padding: "8px 8px 8px", border: 0, borderRight: `1px solid ${C.line}`, margin: 0, textAlign: "left", display: "flex", flexDirection: "column", alignItems: "stretch", gap: 5, position: "relative", minWidth: 0 };
+  if (out) return (
+    <div aria-hidden="true" style={{ ...base, background: C.white }}>
+      <span style={{ fontFamily: DISPLAY, fontSize: 24, fontWeight: 500, color: C.faint, lineHeight: 1 }}>{date}</span>
+    </div>
+  );
+  const day = wm.getDay(d);
+  const r = day.rating;
+  const autoLost = wm.isAutoLost(d);
+  const isToday = d === today;
+  const weekend = weekdayIx(d) >= 5;
+  const live = day.tasks.filter(isLive);
+  const doneN = live.filter(t => t.done).length;
+  // Planned tasks first, then routine that only runs on some days, then daily routine
+  const rank = (t) => (!t.routineId ? 0 : (wm.routineMap.get(t.routineId)?.days || []).every(Boolean) ? 2 : 1);
+  const shown = [...live].sort((a, b) => rank(a) - rank(b)).slice(0, 3);
+  const more = live.length - shown.length;
+  const cost = wm.costOf(d);
+  const badge = wm.chainBadge(d);
+  const broken = wm.chainBroken(d);
+  const state = r ? RATING[r].name : autoLost ? "not rated, counts as lost" : "";
+  return (
+    <button type="button" onClick={onClick} aria-pressed={picked || undefined} className="wm-hover"
+      aria-label={`Plan ${longDate(d)}${isToday ? ", today" : ""}${state ? `, ${state.toLowerCase()}` : ""}${live.length ? `, ${doneN} of ${live.length} done` : ""}`}
+      style={{ ...base, cursor: "pointer", color: C.ink, background: picked ? "#DCEFE4" : selected || isToday ? C.mist : weekend ? C.wash2 : C.white, boxShadow: picked || selected ? `inset 0 0 0 2px ${C.ink}` : isToday ? `inset 0 0 0 2px ${C.green}` : "none" }}>
+      {(r || autoLost) && <span aria-hidden="true" style={{ position: "absolute", left: 0, right: 0, top: 0, height: 5, background: r ? RATING[r].bg : AUTO_LOST }} />}
+      <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4, flexWrap: "wrap", paddingTop: 2 }}>
+        <span style={{ fontFamily: DISPLAY, fontSize: 24, fontWeight: 700, lineHeight: 1, letterSpacing: "-.02em" }}>{date}</span>
+        {picked && <span aria-hidden="true" style={{ width: 20, height: 20, borderRadius: 999, background: C.ink, color: C.white, fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center" }}>✓</span>}
+        {isToday && !picked && <span style={{ fontSize: 11, fontWeight: 700, color: C.greenText }}>Today</span>}
+        {r && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 999, background: RATING[r].bg, color: RATING[r].fg }}>{RATING[r].short}</span>}
+        {autoLost && <span style={{ fontSize: 10, fontWeight: 700, color: C.danger }}>Not rated</span>}
+        {!r && d === yesterday && <span style={{ fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 999, border: `1px dashed ${C.muted}`, color: C.ink2 }}>Rate</span>}
+      </span>
+      {broken && <span style={{ fontSize: 10, fontWeight: 700, color: C.danger }}>✕ Chain broken</span>}
+      {shown.map(t => (
+        <span key={t.id} style={{ borderLeft: `3px solid ${t.done ? C.mistLine : C.green}`, paddingLeft: 6, fontSize: 11, fontWeight: 600, lineHeight: 1.3, color: t.done ? C.muted : C.ink, textDecoration: t.done ? "line-through" : "none", overflowWrap: "anywhere" }}>
+          {t.text}{t.rolled ? ` ↻${t.rolled}` : ""}
+        </span>
+      ))}
+      {more > 0 && <span style={{ fontSize: 11, color: C.muted, paddingLeft: 9 }}>+{more} more</span>}
+      <span style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
+        {(cost > 0 || badge) && (
+          <span style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+            <span style={{ fontSize: 10, fontWeight: 700, color: C.danger }}>{cost > 0 ? `−${fmt(cost)}h` : ""}</span>
+            {badge && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 6px", borderRadius: 999, background: C.green, color: C.ink }}>{badge}</span>}
+          </span>
+        )}
+        {live.length > 0 && (
+          <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <Bar pct={doneN / live.length} label="Tasks done" height={4} />
+            <span style={{ fontSize: 10, fontWeight: 600, color: C.muted, fontVariantNumeric: "tabular-nums" }}>{doneN} / {live.length}</span>
+          </span>
+        )}
+      </span>
+    </button>
+  );
+}
 
-  // Unfinished tasks from the last two weeks — only surfaced on the real today
-  const carry = [];
-  if (isToday) {
-    for (let i = CARRY_LOOKBACK; i >= 1; i--) {
-      const s = addDays(date, -i);
-      wm.getDay(s).tasks.forEach(task => { if (isOpenTask(task)) carry.push({ task, from: s }); });
+function WeekCell({ wm, monday, selected, onClick }) {
+  const week = { ...EMPTY_WEEK, ...(wm.weeks[monday] || {}) };
+  const own = week.targets.filter(t => !t.carried);
+  const now = mondayOf(wm.today) === monday;
+  return (
+    <button type="button" onClick={onClick} aria-label={`Plan week ${isoWeek(monday)}`} className="wm-hover"
+      style={{ minHeight: 132, padding: "8px 10px", border: 0, margin: 0, textAlign: "left", display: "flex", flexDirection: "column", alignItems: "stretch", gap: 5, cursor: "pointer", color: C.ink, background: selected ? C.mist : C.white, boxShadow: selected ? `inset 0 0 0 2px ${C.ink}` : now ? `inset 3px 0 0 ${C.green}` : "none" }}>
+      <span style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 6 }}>
+        <span style={{ fontFamily: DISPLAY, fontSize: 16, fontWeight: 700 }}>Week {isoWeek(monday)}</span>
+        {own.length > 0 && <span style={{ fontSize: 11, fontWeight: 600, color: C.muted }}>{own.filter(t => t.done).length} / {own.length}</span>}
+      </span>
+      {week.targets.slice(0, 4).map(t => (
+        <span key={t.id} style={{ display: "grid", gridTemplateColumns: "12px 1fr", gap: 5, fontSize: 11, lineHeight: 1.3, fontWeight: 600 }}>
+          <span aria-hidden="true" style={{ color: t.done ? C.greenText : C.muted }}>{t.done ? "✓" : t.carried ? "→" : "○"}</span>
+          <span style={{ color: t.done || t.carried ? C.muted : C.ink, textDecoration: t.done ? "line-through" : "none", overflowWrap: "anywhere" }}>{t.text}</span>
+        </span>
+      ))}
+      {week.targets.length > 4 && <span style={{ fontSize: 11, color: C.muted }}>+{week.targets.length - 4} more</span>}
+      <span style={{ marginTop: "auto", fontSize: 12, fontWeight: 700, color: C.greenText }}>{week.targets.length ? "Open week" : "+ Week goal"}</span>
+    </button>
+  );
+}
+
+// ─── Day planner ──────────────────────────────────────────────────────────────
+function DayPanel({ wm, d }) {
+  const { today } = wm;
+  const day = wm.getDay(d);
+  const offset = daysBetween(today, d);
+  const when = offset === 0 ? "Today" : offset === 1 ? "Tomorrow" : offset > 1 ? `In ${offset} days` : offset === -1 ? "Yesterday" : `${-offset} days ago`;
+  const live = day.tasks.filter(isLive);
+  const done = live.filter(t => t.done).length;
+  const left = live.length - done;
+  const won = day.rating === "won";
+  const canClaim = live.length > 0 && left === 0 && !won && d <= today;
+  const message = won ? "Won."
+    : live.length === 0 ? "Nothing planned yet. Add what would make this day a win."
+    : d > today ? "Set the bar for the day before it starts."
+    : left ? `${left} left.` : "Everything is done. Claim the win.";
+  const rate = (r) => wm.updateDay(d, x => ({ ...x, rating: r }));
+  const unfinished = [];
+  if (d >= today) {
+    for (let i = 60; i >= 1; i--) {
+      const from = addDays(today, -i);
+      wm.getDay(from).tasks.forEach(t => { if (!t.done && !t.routineId && isLive(t)) unfinished.push({ t, from }); });
     }
   }
-
-  const live  = day.tasks.filter(isLiveTask);
-  const gone  = day.tasks.filter(x => !isLiveTask(x));
-  const week  = wm.weekMetrics(monday);
-
+  const metrics = wm.config.metrics;
+  const small = { minHeight: 34, padding: "0 12px", fontSize: 12 };
   return (
-    <div>
-      <NavRow
-        t={t}
-        label={fmtDay(date, { weekday: "long", day: "numeric", month: "long" })}
-        sub={`Week ${isoWeek(date)} · Q${quarterOf(date)}${isToday ? " · Today" : date < wm.today ? " · Past" : " · Planning ahead"}`}
-        onPrev={() => setDate(addDays(date, -1))}
-        onNext={() => setDate(addDays(date, 1))}
-        right={!isToday && <button onClick={() => setDate(wm.today)} style={btnStyle(t)}>Jump to today</button>}
-      />
-
-      {/* Rating */}
-      <Card t={t} style={{ marginBottom: 16 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
-          <div style={{ minWidth: 92 }}>
-            <div style={{ fontSize: 30, fontWeight: 800, color: t.text, lineHeight: 1, fontVariantNumeric: "tabular-nums" }}>
-              {stats.pct == null ? "—" : `${Math.round(stats.pct * 100)}%`}
-            </div>
-            <div style={{ fontSize: 10, color: t.sub, letterSpacing: 1.5, marginTop: 4 }}>{stats.done}/{stats.total} DONE</div>
-          </div>
-          <div style={{ flex: 1, minWidth: 240 }}>
-            <div style={{ fontSize: 10, color: t.sub, letterSpacing: 2, fontWeight: 700, marginBottom: 8 }}>
-              RATE THE DAY{suggested && <span style={{ fontWeight: 500, letterSpacing: 0.5 }}> · completion says “{wm.ratingLabel(suggested)}”</span>}
-            </div>
-            <RatingChips wm={wm} s={date} suggested={suggested} />
-          </div>
+    <div style={{ display: "flex", flexDirection: "column" }}>
+      <div style={section({ padding: "20px 70px 16px 22px", gap: 4 })}>
+        <span style={eyebrow}>{when} · Week {isoWeek(d)}</span>
+        <h2 style={{ ...h2, fontSize: 30, lineHeight: 1.05 }}>{longDate(d)}</h2>
+      </div>
+      <div style={section({ background: C.mist })}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+          <span style={{ ...eyebrow, color: C.ink }}>To win this day</span>
+          <span style={{ fontFamily: DISPLAY, fontSize: 16, fontWeight: 700 }}>{done} of {live.length} done</span>
         </div>
-      </Card>
-
-      {isToday && config.rules.length > 0 && (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16, alignItems: "center" }}>
-          <span style={{ fontSize: 10, color: t.sub, letterSpacing: 2, fontWeight: 700 }}>RULES</span>
-          {config.rules.map((r, i) => (
-            <span key={i} style={{ fontSize: 12, color: t.text, background: t.surface, border: `1px solid ${t.border}`, borderRadius: 8, padding: "4px 9px" }}>
-              <span style={{ color: t.sub, marginRight: 5 }}>{i + 1}</span>{r}
-            </span>
+        <Bar pct={live.length ? done / live.length : 0} label="Win tasks done" height={10} track={C.white} fill={live.length && !left ? C.green : C.ink} />
+        <span style={{ fontSize: 14, lineHeight: 1.45, color: C.ink2 }}>{message}</span>
+        <button type="button" disabled={!canClaim} onClick={() => rate("won")}
+          style={btn(canClaim || won ? "ink" : "outline", { minHeight: 48, fontSize: 15, fontWeight: 700, ...(won ? { background: C.green, borderColor: C.green, color: C.ink } : {}), ...(!canClaim && !won ? { opacity: 0.5, cursor: "not-allowed" } : {}) })}>
+          {won ? "Won ✓" : d > today ? "You can claim it on the day" : "Claim the win"}
+        </button>
+      </div>
+      <div style={section()}>
+        <span style={eyebrow}>Rate the day</span>
+        <div role="radiogroup" aria-label="Day rating" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6 }}>
+          {RATINGS.map(r => {
+            const on = day.rating === r.id;
+            const effect = r.id === "won" ? "Chain +1" : isOff(r.id) ? "Planned · no cost" : `−${fmt(wm.dwHours(d))}h business time · breaks the chain`;
+            return (
+              <button key={r.id} type="button" role="radio" aria-checked={on} onClick={() => rate(on ? null : r.id)}
+                style={{ minHeight: 54, padding: "6px 10px", borderRadius: 12, border: on ? `2px solid ${C.ink}` : `1px solid ${C.line2}`, background: on ? C.wash : C.white, display: "flex", alignItems: "center", gap: 8, textAlign: "left", cursor: "pointer", color: C.ink }}>
+                <Swatch bg={r.bg} />
+                <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 13, fontWeight: 700 }}>{r.name}</span>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: r.id === "won" ? C.greenText : isOff(r.id) ? C.muted : C.danger }}>{effect}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        {wm.config.ratingLabels?.[day.rating] && <span style={{ fontSize: 12, color: C.muted }}>{wm.config.ratingLabels[day.rating]}</span>}
+      </div>
+      <div style={section({ gap: 6 })}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+          <span style={eyebrow}>Tasks</span>
+          <span style={{ fontSize: 12, color: C.ink2 }}>{done} / {live.length}</span>
+        </div>
+        {day.tasks.length === 0 && <span style={{ fontSize: 14, color: C.ink2 }}>Nothing planned yet. What has to happen this day for Q{quarterOf(d)} to move?</span>}
+        {day.tasks.map(t => {
+          const gone = !isLive(t);
+          return (
+            <div key={t.id} style={{ display: "grid", gridTemplateColumns: "22px 1fr auto 32px", gap: 8, alignItems: "center", minHeight: 42 }}>
+              <input type="checkbox" aria-label={`Done: ${t.text}`} checked={!!t.done} disabled={gone} onChange={() => wm.patchTask(d, t.id, { done: !t.done })} style={{ width: 18, height: 18, margin: 0 }} />
+              <span style={{ fontSize: 14, lineHeight: 1.35, fontWeight: 600, color: t.done || gone ? C.muted : C.ink, textDecoration: t.done ? "line-through" : "none", overflowWrap: "anywhere", minWidth: 0 }}>
+                {t.text}
+                {t.movedTo && <span style={{ fontSize: 12, fontWeight: 500 }}>  → {shortDate(t.movedTo)}</span>}
+                {t.dropped && <span style={{ fontSize: 12, fontWeight: 500 }}>  · dropped</span>}
+                {t.rolled ? <span style={{ fontSize: 12, fontWeight: 500, color: C.muted }}>  ↻{t.rolled}</span> : null}
+              </span>
+              <span style={{ display: "flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                {t.lane && <Tag>{wm.laneName(t.lane, d)}</Tag>}
+                {t.routineId && <Tag tone="green">Routine</Tag>}
+                <Tag>{wm.areaOf(t.area).tag}</Tag>
+              </span>
+              <IconBtn label={`Remove task: ${t.text}`} onClick={() => wm.updateDay(d, x => ({ ...x, tasks: x.tasks.filter(y => y.id !== t.id) }))} />
+            </div>
+          );
+        })}
+        <AddForm placeholder="Add a task" label="New task" areas={wm.areas} lanes={wm.weekLanes(mondayOf(d), monthOf(d))}
+          onAdd={(text, area, lane) => wm.updateDay(d, x => ({ ...x, tasks: [...x.tasks, { id: uid(), text, area, done: false, ...(lane ? { lane } : {}) }] }))} />
+      </div>
+      {unfinished.length > 0 && (
+        <div style={section({ gap: 8, background: C.wash2 })}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <span style={eyebrow}>Unfinished · {unfinished.length}</span>
+            <button type="button" onClick={() => unfinished.forEach(u => wm.moveTask(u.t, u.from, d))} style={btn("outline", small)}>Bring all here</button>
+          </div>
+          <span style={{ fontSize: 13, color: C.ink2 }}>Left open on earlier days. Bring it forward or drop it on purpose.</span>
+          {unfinished.map(u => (
+            <div key={u.t.id} style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, alignItems: "center", padding: "6px 0", borderTop: `1px solid ${C.line}` }}>
+              <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                <span style={{ fontSize: 14, fontWeight: 600, lineHeight: 1.3, overflowWrap: "anywhere" }}>{u.t.text}</span>
+                <span style={{ fontSize: 11, color: C.ink2 }}>From {shortDate(u.from)} · {daysBetween(u.from, today)} {daysBetween(u.from, today) === 1 ? "day" : "days"} old{u.t.rolled ? ` · pushed ${u.t.rolled}×` : ""}</span>
+              </span>
+              <span style={{ display: "flex", gap: 4 }}>
+                <button type="button" onClick={() => wm.moveTask(u.t, u.from, d)} style={btn("ink", small)}>Here</button>
+                <button type="button" onClick={() => wm.patchTask(u.from, u.t.id, { dropped: true })} style={btn("outline", { ...small, borderColor: C.line2 })}>Drop</button>
+              </span>
+            </div>
           ))}
         </div>
       )}
-
-      <div className="wm-grid2">
-        <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
-          <Card t={t} title="TASKS" right={<span style={{ fontSize: 11, color: t.sub }}>{live.filter(x => x.done).length}/{live.length}</span>}>
-            {live.length === 0 && <div style={{ fontSize: 13, color: t.dim, padding: "4px 0 2px" }}>Nothing planned yet. What has to happen today for the quarter to move?</div>}
-            {live.map(task => (
-              <div key={task.id} className="wm-row" style={{ display: "flex", alignItems: "center", gap: 9, padding: "7px 0", borderBottom: `1px solid ${t.rowSep}` }}>
-                <Check t={t} on={task.done} onClick={() => patchTask(task.id, { done: !task.done })} color={wm.areaOf(task.area).color} label={`Mark ${task.text} done`} />
-                <AreaPicker value={task.area} areas={areas} onChange={a => patchTask(task.id, { area: a })} />
-                <InlineText
-                  t={t}
-                  value={task.text}
-                  onSave={v => patchTask(task.id, { text: v })}
-                  style={{ flex: 1, fontSize: 13, color: task.done ? t.sub : t.text, textDecoration: task.done ? "line-through" : "none" }}
-                />
-                <RolledBadge rolled={task.rolled} t={t} />
-                {!task.done && (
-                  <button title="Push to next day" aria-label="Push to next day" onClick={() => wm.moveTask(task, date, addDays(date, 1))} style={iconBtn(t, { fontSize: 13 })}>→</button>
-                )}
-                <button title="Delete" aria-label="Delete task" onClick={() => deleteTask(task.id)} style={iconBtn(t)}>×</button>
-              </div>
-            ))}
-            {gone.map(task => (
-              <div key={task.id} style={{ display: "flex", alignItems: "center", gap: 9, padding: "6px 0", fontSize: 12, color: t.dim }}>
-                <span style={{ width: 20, textAlign: "center" }}>{task.movedTo ? "→" : "×"}</span>
-                <span style={{ flex: 1, textDecoration: "line-through", overflowWrap: "anywhere" }}>{task.text}</span>
-                <span>{task.movedTo ? fmtDay(task.movedTo) : "dropped"}</span>
-              </div>
-            ))}
-            <AddRow t={t} placeholder="Add a task…" onAdd={addTask} areas={areas} defaultArea={areas[0]?.id} />
-          </Card>
-
-          {carry.length > 0 && (
-            <Card
-              t={t}
-              title={`UNFINISHED · ${carry.length}`}
-              right={<button onClick={() => carry.forEach(c => wm.moveTask(c.task, c.from, date))} style={btnStyle(t)}>Bring all to today</button>}
-              style={{ borderColor: "#f59e0b44" }}
-            >
-              <div style={{ fontSize: 12, color: t.sub, marginBottom: 8, lineHeight: 1.5 }}>
-                Left open on earlier days. Bring it forward or drop it on purpose. Don't let it rot.
-              </div>
-              {carry.map(({ task, from }) => (
-                <div key={task.id} style={{ display: "flex", alignItems: "center", gap: "6px 9px", padding: "7px 0", borderBottom: `1px solid ${t.rowSep}`, flexWrap: "wrap" }}>
-                  <span style={{ display: "flex", alignItems: "center", gap: 9, flex: "1 1 200px", minWidth: 0 }}>
-                    <span style={{ width: 9, height: 9, borderRadius: "50%", background: wm.areaOf(task.area).color, flexShrink: 0 }} />
-                    <span style={{ fontSize: 13, color: t.text, minWidth: 0, overflowWrap: "anywhere" }}>{task.text}</span>
-                  </span>
-                  <span style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto" }}>
-                    <span style={{ fontSize: 11, color: t.sub }}>{fmtDay(from, { day: "numeric", month: "short" })}</span>
-                    <RolledBadge rolled={task.rolled} t={t} />
-                    <button onClick={() => wm.moveTask(task, from, date)} style={btnStyle(t, "ghost", { padding: "4px 8px", fontSize: 11 })}>Today</button>
-                    <button
-                      onClick={() => wm.updateDay(from, d => ({ ...d, tasks: d.tasks.map(x => (x.id === task.id ? { ...x, dropped: true } : x)) }))}
-                      style={btnStyle(t, "ghost", { padding: "4px 8px", fontSize: 11 })}
-                    >Drop</button>
-                  </span>
-                </div>
-              ))}
-            </Card>
-          )}
+      {metrics.length > 0 && (
+        <div style={section({ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 })}>
+          {metrics.map(m => (
+            <label key={m.id} style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600, color: C.ink2, minWidth: 0 }}>
+              {m.label}
+              <NumField value={day.metrics?.[m.id]} placeholder={m.unit || "0"} onSave={(v) => wm.updateDay(d, x => ({ ...x, metrics: { ...x.metrics, [m.id]: v } }))}
+                style={field({ minHeight: 42, width: "100%" })} />
+            </label>
+          ))}
         </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
-          <Card
-            t={t}
-            title="ROUTINE"
-            right={<button onClick={() => wm.setView("setup")} style={iconBtn(t, { fontSize: 11, color: t.sub })}>Edit</button>}
-          >
-            {routine.length === 0 && (
-              <div style={{ fontSize: 13, color: t.dim, lineHeight: 1.5 }}>
-                No routine for {WEEKDAYS[weekdayIx(date)]}. Set it once in Setup instead of retyping it every day.
-              </div>
-            )}
-            {routine.map(r => {
-              const on = !!day.routine?.[r.id];
-              return (
-                <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 9, padding: "6px 0" }}>
-                  <Check t={t} on={on} color={wm.areaOf(r.area).color} label={`Mark ${r.label} done`} onClick={() => update(d => ({ ...d, routine: { ...d.routine, [r.id]: !on } }))} />
-                  <span style={{ fontSize: 13, color: on ? t.sub : t.text, textDecoration: on ? "line-through" : "none", flex: 1 }}>{r.label}</span>
-                  <span style={{ width: 7, height: 7, borderRadius: "50%", background: wm.areaOf(r.area).color, opacity: 0.7 }} />
-                </div>
-              );
-            })}
-          </Card>
-
-          <Card t={t} title="SCOREBOARD">
-            {config.metrics.length === 0 && <div style={{ fontSize: 13, color: t.dim }}>Add numbers to track in Setup.</div>}
-            {config.metrics.map(m => {
-              const w = week[m.id];
-              const wk = m.agg === "sum" ? `${fmtNum(w.total)}${m.target != null ? ` / ${m.target}` : ""} this week` : m.target != null ? `target ${m.target}${m.unit}` : "";
-              return (
-                <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0" }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontSize: 13, color: t.text }}>{m.label}</div>
-                    <div style={{ fontSize: 11, color: t.sub }}>{wk}</div>
-                  </div>
-                  <NumberField t={t} value={day.metrics?.[m.id]} onSave={v => update(d => ({ ...d, metrics: { ...d.metrics, [m.id]: v } }))} />
-                  <span style={{ fontSize: 11, color: t.sub, width: 22 }}>{m.unit}</span>
-                </div>
-              );
-            })}
-          </Card>
-
-          <Card t={t} title="NOTES">
-            <NoteArea t={t} value={day.note} onChange={v => update(d => ({ ...d, note: v }))} placeholder="What happened? What got in the way?" />
-          </Card>
-        </div>
+      )}
+      <div style={section({ gap: 8, borderBottom: 0, paddingBottom: 24 })}>
+        <label htmlFor="wm-dnote" style={eyebrow}>Note</label>
+        <textarea id="wm-dnote" value={day.note || ""} onChange={(e) => wm.updateDay(d, x => ({ ...x, note: e.target.value }))} placeholder="What happened? What got in the way?"
+          style={field({ minHeight: 72, padding: "10px 12px", lineHeight: 1.5, resize: "vertical" })} />
       </div>
     </div>
   );
 }
 
-// ─── Week view ────────────────────────────────────────────────────────────────
-function WeekView({ wm, date, setDate, openDay }) {
-  const { t, config } = wm;
-  const monday = mondayOf(date);
-  const days   = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
-  const week   = { ...EMPTY_WEEK, ...(wm.weeks[monday] || {}) };
-  const prevMonday = addDays(monday, -7);
-  const prevOpen   = (wm.weeks[prevMonday]?.targets || []).filter(x => !x.done && !x.carried);
-  const metrics    = wm.weekMetrics(monday);
-  const [aiState, setAiState] = useState({ loading: false, error: null });
-
-  const setWeek     = (fn) => wm.setWeek(monday, fn);
-  const patchTarget = (id, patch) => setWeek(w => ({ ...w, targets: w.targets.map(x => (x.id === id ? { ...x, ...patch } : x)) }));
-  const setReview   = (patch) => setWeek(w => ({ ...w, review: { ...w.review, ...patch } }));
-
-  const carryTargets = () => {
-    wm.setWeek(prevMonday, w => ({ ...w, targets: w.targets.map(x => (!x.done && !x.carried ? { ...x, carried: true } : x)) }));
-    setWeek(w => ({ ...w, targets: [...w.targets, ...prevOpen.map(x => ({ id: uid(), text: x.text, done: false }))] }));
+// ─── Week planner ─────────────────────────────────────────────────────────────
+function WeekPanel({ wm, monday }) {
+  const { today, config } = wm;
+  const week = { ...EMPTY_WEEK, ...(wm.weeks[monday] || {}) };
+  const sunday = addDays(monday, 6);
+  const prev = addDays(monday, -7);
+  const carry = ((wm.weeks[prev] || {}).targets || []).filter(t => !t.done && !t.carried);
+  const own = week.targets.filter(t => !t.carried);
+  const metrics = wm.weekMetrics(monday);
+  const [ai, setAi] = useState({ loading: false, error: null });
+  const setWeek = (fn) => wm.setWeek(monday, fn);
+  const setReview = (patch) => setWeek(w => ({ ...w, review: { ...w.review, ...patch } }));
+  const carryOver = () => {
+    wm.setWeek(prev, w => ({ ...w, targets: w.targets.map(t => (!t.done && !t.carried ? { ...t, carried: true } : t)) }));
+    setWeek(w => ({ ...w, targets: [...w.targets, ...carry.map(t => ({ id: uid(), text: t.text, done: false }))] }));
   };
-
-  const runAiReview = async () => {
-    setAiState({ loading: true, error: null });
-    const q  = quarterOf(monday);
-    const yr = Number(monday.slice(0, 4));
+  const review = async () => {
+    setAi({ loading: true, error: null });
+    const year = Number(monday.slice(0, 4));
+    const q = quarterOf(monday);
     const payload = {
-      week: `${fmtDay(monday)} – ${fmtDay(days[6])} ${yr} (ISO week ${isoWeek(monday)})`,
-      quarterGoals: wm.goals.filter(g => g.year === yr && g.q === q).map(g => ({
-        goal: g.title, area: wm.areaOf(g.area).label, status: g.status, progress: wm.goalProgress(g).text,
-      })),
-      weeklyTargets: week.targets.map(x => ({ target: x.text, done: !!x.done })),
-      scoreboard: config.metrics.map(m => ({
-        metric: m.label, unit: m.unit, target: m.target,
-        actual: m.agg === "sum" ? metrics[m.id].total : metrics[m.id].latest, aggregation: m.agg,
-      })),
-      days: days.map(s => {
-        const d = wm.getDay(s);
-        const st = dayStats(d, wm.routineFor(s));
+      week: `${shortDate(monday)} – ${shortDate(sunday)} ${year} (ISO week ${isoWeek(monday)})`,
+      quarterGoals: wm.goals.filter(g => g.year === year && g.q === q).map(g => ({ goal: g.title, area: wm.areaOf(g.area).name, status: g.status, progress: wm.goalProgress(g).text })),
+      weeklyTargets: week.targets.map(t => ({ target: t.text, done: !!t.done })),
+      scoreboard: config.metrics.map(m => ({ metric: m.label, unit: m.unit, target: m.target, actual: m.agg === "sum" ? metrics[m.id].total : metrics[m.id].latest, aggregation: m.agg })),
+      days: Array.from({ length: 7 }, (_, i) => addDays(monday, i)).map(d => {
+        const day = wm.getDay(d);
+        const live = day.tasks.filter(isLive);
         return {
-          date: fmtDay(s), rating: d.rating ? wm.ratingLabel(d.rating) : null,
-          completion: st.pct == null ? null : `${st.done}/${st.total}`,
-          tasks: d.tasks.map(x => ({ task: x.text, done: !!x.done, pushedTimes: x.rolled || 0, pushedToLaterDay: !!x.movedTo, dropped: !!x.dropped })),
-          note: d.note || undefined,
+          date: longDate(d), rating: day.rating ? RATING[day.rating].name : null,
+          completion: live.length ? `${live.filter(t => t.done).length}/${live.length}` : null,
+          tasks: day.tasks.map(t => ({ task: t.text, done: !!t.done, pushedTimes: t.rolled || 0, pushedToLaterDay: !!t.movedTo, dropped: !!t.dropped })),
+          note: day.note || undefined,
         };
       }),
       selfReview: week.review,
@@ -622,1175 +1676,802 @@ function WeekView({ wm, date, setDate, openDay }) {
       const text = (data.content || []).filter(b => b.type === "text").map(b => b.text).join("\n").trim();
       if (!text) throw new Error("Empty response");
       setWeek(w => ({ ...w, ai: { text, at: Date.now() } }));
-      setAiState({ loading: false, error: null });
+      setAi({ loading: false, error: null });
     } catch (e) {
-      setAiState({ loading: false, error: e.message });
+      setAi({ loading: false, error: e.message });
     }
   };
-
-  const doneTargets = week.targets.filter(x => x.done).length;
-
   return (
-    <div>
-      <NavRow
-        t={t}
-        label={`Week ${isoWeek(monday)}`}
-        sub={`${fmtDay(monday, { day: "numeric", month: "short" })} – ${fmtDay(days[6], { day: "numeric", month: "short", year: "numeric" })}`}
-        onPrev={() => setDate(addDays(monday, -7))}
-        onNext={() => setDate(addDays(monday, 7))}
-        right={mondayOf(wm.today) !== monday && <button onClick={() => setDate(wm.today)} style={btnStyle(t)}>This week</button>}
-      />
-
-      {/* Day strip */}
-      <div className="wm-strip" style={{ marginBottom: 16 }}>
-        {days.map(s => {
-          const d  = wm.getDay(s);
-          const st = dayStats(d, wm.routineFor(s));
-          const r  = wm.ratingById(d.rating);
-          const pct = s <= wm.today || st.done > 0 ? st.pct : null;
-          return (
-            <button
-              key={s}
-              onClick={() => openDay(s)}
-              style={{
-                background: r ? r.color + "22" : t.card, border: `1px solid ${s === wm.today ? t.text : r ? r.color + "66" : t.border}`,
-                borderRadius: 12, padding: "10px 8px", cursor: "pointer", textAlign: "left", fontFamily: "inherit", minWidth: 0,
-              }}
-            >
-              <div style={{ fontSize: 10, color: t.sub, letterSpacing: 1.5, fontWeight: 700 }}>{WEEKDAYS[weekdayIx(s)].toUpperCase()}</div>
-              <div style={{ fontSize: 20, fontWeight: 800, color: t.text, lineHeight: 1.2 }}>{fromKey(s).getDate()}</div>
-              <div style={{ fontSize: 11, color: t.sub, margin: "2px 0 6px", fontVariantNumeric: "tabular-nums" }}>{pct == null ? "—" : `${Math.round(pct * 100)}%`}</div>
-              <Bar t={t} pct={pct} color={r?.color || t.sub} h={3} />
-            </button>
-          );
-        })}
+    <div style={{ display: "flex", flexDirection: "column" }}>
+      <div style={section({ padding: "20px 70px 16px 22px", gap: 4 })}>
+        <span style={eyebrow}>{shortDate(monday)} – {shortDate(sunday)}{mondayOf(today) === monday ? " · This week" : ""}</span>
+        <h2 style={{ ...h2, fontSize: 30, lineHeight: 1.05 }}>Week {isoWeek(monday)}</h2>
       </div>
-
-      <div className="wm-grid2">
-        <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
-          <Card t={t} title="WEEKLY TARGETS" right={<span style={{ fontSize: 11, color: t.sub }}>{doneTargets}/{week.targets.length}</span>}>
-            {week.targets.length === 0 && <div style={{ fontSize: 13, color: t.dim }}>3–5 outcomes that make this week a win. Outcomes, not activities.</div>}
-            {week.targets.map(x => (
-              <div key={x.id} style={{ display: "flex", alignItems: "center", gap: 9, padding: "7px 0", borderBottom: `1px solid ${t.rowSep}` }}>
-                <Check t={t} on={!!x.done} onClick={() => patchTarget(x.id, { done: !x.done })} label={`Mark ${x.text} done`} />
-                <InlineText
-                  t={t}
-                  value={x.text}
-                  onSave={v => patchTarget(x.id, { text: v })}
-                  style={{ flex: 1, fontSize: 13, color: x.done ? t.sub : x.carried ? t.dim : t.text, textDecoration: x.done || x.carried ? "line-through" : "none" }}
-                />
-                {x.carried && <span style={{ fontSize: 11, color: t.dim }}>→ next week</span>}
-                <button aria-label="Delete target" onClick={() => setWeek(w => ({ ...w, targets: w.targets.filter(y => y.id !== x.id) }))} style={iconBtn(t)}>×</button>
-              </div>
-            ))}
-            {prevOpen.length > 0 && (
-              <button onClick={carryTargets} style={btnStyle(t, "ghost", { marginTop: 10, width: "100%", borderStyle: "dashed" })}>
-                Carry {prevOpen.length} unfinished target{prevOpen.length > 1 ? "s" : ""} from last week
-              </button>
-            )}
-            <AddRow t={t} placeholder="Add a target…" onAdd={text => setWeek(w => ({ ...w, targets: [...w.targets, { id: uid(), text, done: false }] }))} />
-          </Card>
-
-          <Card t={t} title="SCOREBOARD">
-            {config.metrics.map(m => {
-              const w = metrics[m.id];
-              const actual = m.agg === "sum" ? w.total : w.latest;
-              const hit = m.target != null && actual != null && (m.dir === "down" ? actual <= m.target : actual >= m.target);
-              const pct = m.target ? (m.agg === "sum" ? actual / m.target : hit ? 1 : 0) : null;
-              const max = Math.max(...w.values.map(v => v || 0), 0.0001);
-              return (
-                <div key={m.id} style={{ padding: "8px 0", borderBottom: `1px solid ${t.rowSep}` }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
-                    <span style={{ fontSize: 13, color: t.text }}>{m.label}</span>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: hit ? "#22c55e" : t.text, fontVariantNumeric: "tabular-nums" }}>
-                      {actual == null ? "—" : `${fmtNum(actual)}${m.unit}`}{m.target != null && <span style={{ color: t.sub, fontWeight: 500 }}> / {m.target}{m.unit}</span>}
-                    </span>
-                  </div>
-                  <div style={{ display: "flex", gap: 3, alignItems: "flex-end", height: 26, margin: "6px 0 4px" }}>
-                    {w.values.map((v, i) => (
-                      <div key={i} title={`${WEEKDAYS[i]}: ${fmtNum(v)}${m.unit}`} style={{ flex: 1, height: v == null ? 2 : m.agg === "sum" ? `${Math.max(8, (v / max) * 100)}%` : "100%", background: v == null ? t.track : m.agg === "sum" ? t.sub : t.track, borderRadius: 2, position: "relative" }}>
-                        {m.agg === "last" && v != null && <span style={{ position: "absolute", inset: 0, fontSize: 9, color: t.text, display: "flex", alignItems: "center", justifyContent: "center" }}>{fmtNum(v)}</span>}
-                      </div>
-                    ))}
-                  </div>
-                  {pct != null && m.agg === "sum" && <Bar t={t} pct={pct} color={hit ? "#22c55e" : "#f59e0b"} />}
-                </div>
-              );
-            })}
-          </Card>
+      <div style={section({ gap: 6 })}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+          <span style={eyebrow}>Week goals</span>
+          <span style={{ fontSize: 12, color: C.ink2 }}>{own.filter(t => t.done).length} / {own.length}</span>
         </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
-          <Card t={t} title="WEEKLY REVIEW">
-            <div style={{ fontSize: 12, color: t.sub, marginBottom: 6 }}>Score the week, honestly</div>
-            <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 14 }}>
-              {Array.from({ length: 10 }, (_, i) => i + 1).map(n => {
-                const on = week.review.score === n;
-                const c  = n >= 8 ? "#22c55e" : n >= 5 ? "#f59e0b" : "#ef4444";
-                return (
-                  <button
-                    key={n}
-                    onClick={() => setReview({ score: on ? null : n })}
-                    aria-pressed={on}
-                    style={{ width: 30, height: 30, borderRadius: 8, cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit", background: on ? c : "transparent", color: on ? "#0a0a0a" : t.sub, border: `1px solid ${on ? c : t.inputBorder}` }}
-                  >{n}</button>
-                );
-              })}
-            </div>
-            {[
-              ["worked", "What worked"],
-              ["didnt",  "What didn't, and why"],
-              ["next",   "One change for next week"],
-            ].map(([k, label]) => (
-              <div key={k} style={{ marginBottom: 10 }}>
-                <div style={{ fontSize: 12, color: t.sub, marginBottom: 5 }}>{label}</div>
-                <NoteArea t={t} rows={2} value={week.review[k]} onChange={v => setReview({ [k]: v })} />
-              </div>
-            ))}
-          </Card>
-
-          <Card
-            t={t}
-            title="ADVISOR"
-            right={<button onClick={runAiReview} disabled={aiState.loading} style={btnStyle(t, "solid", { opacity: aiState.loading ? 0.5 : 1 })}>{aiState.loading ? "Reading your week…" : week.ai ? "Re-run" : "Review my week"}</button>}
-          >
-            {!week.ai && !aiState.error && (
-              <div style={{ fontSize: 13, color: t.dim, lineHeight: 1.5 }}>
-                Sends this week's targets, tasks, scoreboard and review to Claude for a blunt read on where plan and output diverged.
-              </div>
-            )}
-            {aiState.error && <div style={{ fontSize: 12, color: "#ef4444" }}>Couldn't get a review: {aiState.error}</div>}
-            {week.ai && (
-              <>
-                <div style={{ fontSize: 13, color: t.text, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{week.ai.text}</div>
-                <div style={{ fontSize: 10, color: t.dim, marginTop: 8 }}>{new Date(week.ai.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}</div>
-              </>
-            )}
-          </Card>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ─── Shared day/week pieces (Month view cells, phone panel) ──────────────────
-function RatingChips({ wm, s, suggested, small }) {
-  const { t } = wm;
-  const day = wm.getDay(s);
-  return (
-    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-      {wm.ratings.map(r => {
-        const on = day.rating === r.id;
-        return (
-          <button
-            key={r.id}
-            onClick={() => wm.updateDay(s, d => ({ ...d, rating: on ? null : r.id }))}
-            aria-pressed={on}
-            style={{
-              display: "flex", alignItems: "center", gap: 6, padding: small ? "5px 9px" : "6px 10px", borderRadius: 20, cursor: "pointer",
-              fontSize: small ? 11.5 : 12, fontWeight: on ? 700 : 500, fontFamily: "inherit",
-              background: on ? r.color + "26" : "transparent", color: on ? t.text : t.sub,
-              border: `1px solid ${on ? r.color : suggested === r.id ? r.color + "88" : t.inputBorder}`,
-            }}
-          >
-            <span style={{ width: 8, height: 8, borderRadius: "50%", background: r.color }} />
-            {r.label}
+        {week.targets.length === 0 && <span style={{ fontSize: 14, color: C.ink2 }}>No goals yet. What would make this week a win?</span>}
+        {week.targets.map(t => (
+          <div key={t.id} style={{ display: "grid", gridTemplateColumns: "22px 1fr 32px", gap: 8, alignItems: "center", minHeight: 42 }}>
+            <input type="checkbox" aria-label={`Done: ${t.text}`} checked={!!t.done} disabled={!!t.carried} style={{ width: 18, height: 18, margin: 0 }}
+              onChange={() => setWeek(w => ({ ...w, targets: w.targets.map(x => (x.id === t.id ? { ...x, done: !x.done } : x)) }))} />
+            <span style={{ fontSize: 14, lineHeight: 1.35, fontWeight: 600, color: t.done || t.carried ? C.muted : C.ink, textDecoration: t.done ? "line-through" : "none", overflowWrap: "anywhere" }}>
+              {t.text}{t.carried && <span style={{ fontSize: 12, fontWeight: 500 }}>  → week {isoWeek(addDays(monday, 7))}</span>}
+            </span>
+            <IconBtn label={`Remove goal: ${t.text}`} onClick={() => setWeek(w => ({ ...w, targets: w.targets.filter(x => x.id !== t.id) }))} />
+          </div>
+        ))}
+        {carry.length > 0 && (
+          <button type="button" onClick={carryOver} style={btn("outline", { borderStyle: "dashed", borderColor: C.faint })}>
+            Carry {carry.length} unfinished {carry.length === 1 ? "goal" : "goals"} from week {isoWeek(prev)}
           </button>
-        );
-      })}
-    </div>
-  );
-}
-
-// The coloured dot in a month cell; opens a small menu of ratings
-function RatingDot({ wm, s }) {
-  const { t } = wm;
-  const [open, setOpen] = useState(false);
-  const ref = useRef(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e) => { if (!ref.current?.contains(e.target)) setOpen(false); };
-    const esc   = (e) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("pointerdown", close);
-    document.addEventListener("keydown", esc);
-    return () => { document.removeEventListener("pointerdown", close); document.removeEventListener("keydown", esc); };
-  }, [open]);
-  const r = wm.ratingById(wm.getDay(s).rating);
-  const pick = (id) => { wm.updateDay(s, d => ({ ...d, rating: id })); setOpen(false); };
-  const item = { display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", borderRadius: 6, border: "none", color: t.text, fontSize: 12, cursor: "pointer", fontFamily: "inherit", textAlign: "left" };
-
-  return (
-    <span ref={ref} className="wm-cell-dot" style={{ position: "relative", display: "inline-flex" }}>
-      <button
-        onClick={() => setOpen(o => !o)}
-        aria-label={`Rate ${fmtDay(s)}${r ? `, now ${r.label}` : ""}`}
-        aria-expanded={open}
-        title={r ? r.label : "Rate the day"}
-        style={{ width: 13, height: 13, borderRadius: "50%", padding: 0, cursor: "pointer", background: r ? r.color : "transparent", border: `1.5px solid ${r ? r.color : t.checkBorder}` }}
-      />
-      {open && (
-        <div role="menu" style={{ position: "absolute", top: 19, left: -6, zIndex: 30, minWidth: 180, background: t.card, border: `1px solid ${t.border}`, borderRadius: 10, padding: 5, boxShadow: "0 10px 30px rgba(0,0,0,0.28)", display: "flex", flexDirection: "column" }}>
-          {wm.ratings.map(x => (
-            <button key={x.id} role="menuitem" onClick={() => pick(x.id)} style={{ ...item, background: r?.id === x.id ? t.surface : "transparent" }}>
-              <span style={{ width: 9, height: 9, borderRadius: "50%", background: x.color, flexShrink: 0 }} />{x.label}
-            </button>
-          ))}
-          {r && <button role="menuitem" onClick={() => pick(null)} style={{ ...item, background: "transparent", color: t.sub }}>Clear rating</button>}
-        </div>
-      )}
-    </span>
-  );
-}
-
-// "+ Add" that turns into an input; Enter adds and stays open for the next line
-function InlineAdd({ t, onAdd, label, areas, panel }) {
-  const [open, setOpen] = useState(false);
-  const [text, setText] = useState("");
-  const [area, setArea] = useState(areas?.[0]?.id);
-  const cancelled = useRef(false);
-  const fs = panel ? 13 : 11.5;
-  const commit = () => { const v = text.trim(); if (v) onAdd(v, area); setText(""); };
-
-  if (!open) {
-    return (
-      <button
-        className="wm-add"
-        onClick={() => setOpen(true)}
-        aria-label={label}
-        style={{ alignSelf: "flex-start", background: "none", border: "none", color: t.sub, fontSize: fs, cursor: "pointer", padding: panel ? "8px 0 0" : "3px 0 0", fontFamily: "inherit" }}
-      >+ Add</button>
-    );
-  }
-  return (
-    <div
-      style={{ display: "flex", gap: 4, alignItems: "center", marginTop: 3 }}
-      onBlur={e => {
-        if (e.currentTarget.contains(e.relatedTarget)) return;
-        if (!cancelled.current) commit();
-        cancelled.current = false;
-        setOpen(false);
-      }}
-    >
-      {areas && <AreaPicker value={area} areas={areas} onChange={setArea} />}
-      <input
-        autoFocus
-        value={text}
-        onChange={e => setText(e.target.value)}
-        onKeyDown={e => {
-          if (e.key === "Enter") commit();
-          if (e.key === "Escape") { cancelled.current = true; e.currentTarget.blur(); }
-        }}
-        placeholder="Type, then Enter"
-        aria-label={label}
-        style={inputStyle(t, { flex: 1, width: "100%", fontSize: fs, padding: panel ? "7px 9px" : "3px 6px" })}
-      />
-    </div>
-  );
-}
-
-// A day's tasks + routine, editable in place — a month cell, or the phone panel
-function DayList({ wm, s, panel = false, showRoutine = true }) {
-  const { t, areas } = wm;
-  const day     = wm.getDay(s);
-  const routine = showRoutine ? wm.routineFor(s) : [];
-  const fs  = panel ? 13 : 11.5;
-  const box = panel ? 18 : 13;
-  const gap = panel ? 9 : 5;
-  const pad = panel ? "6px 0" : "2px 0";
-  const patch = (id, p) => wm.updateDay(s, d => ({ ...d, tasks: d.tasks.map(x => (x.id === id ? { ...x, ...p } : x)) }));
-
-  return (
-    <div className={panel ? "wm-daylist wm-daylist-panel" : "wm-daylist"} style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {day.tasks.map(task => (isLiveTask(task) ? (
-        <div key={task.id} className="wm-task" style={{ display: "flex", alignItems: "flex-start", gap, padding: pad }}>
-          <Check t={t} size={box} on={task.done} color={wm.areaOf(task.area).color} onClick={() => patch(task.id, { done: !task.done })} label={`Mark ${task.text} done`} />
-          <InlineText
-            t={t}
-            value={task.text}
-            onSave={v => patch(task.id, { text: v })}
-            style={{ flex: 1, fontSize: fs, lineHeight: 1.35, color: task.done ? t.sub : t.text, textDecoration: task.done ? "line-through" : "none" }}
-          />
-          {task.rolled > 0 && (panel
-            ? <RolledBadge rolled={task.rolled} t={t} />
-            : <span title={`Pushed ${task.rolled}×`} style={{ fontSize: 9.5, fontWeight: 700, color: task.rolled >= NAG_ROLLS ? "#ef4444" : t.sub, flexShrink: 0 }}>↻{task.rolled}</span>)}
-          <span className="wm-task-actions" style={{ display: "flex", flexShrink: 0 }}>
-            {!task.done && <button aria-label="Push to next day" title="Push to next day" onClick={() => wm.moveTask(task, s, addDays(s, 1))} style={iconBtn(t, { fontSize: panel ? 13 : 11, padding: "0 2px" })}>→</button>}
-            <button aria-label="Delete task" title="Delete" onClick={() => wm.updateDay(s, d => ({ ...d, tasks: d.tasks.filter(x => x.id !== task.id) }))} style={iconBtn(t, { fontSize: panel ? 15 : 12, padding: "0 2px" })}>×</button>
-          </span>
-        </div>
-      ) : (
-        <div key={task.id} title={task.movedTo ? `Moved to ${fmtDay(task.movedTo)}` : "Dropped"} style={{ fontSize: fs - 1, lineHeight: 1.35, color: t.dim, textDecoration: "line-through", padding: pad, paddingLeft: box + gap, overflowWrap: "anywhere" }}>
-          {task.text}{task.movedTo ? " →" : ""}
-        </div>
-      )))}
-      {routine.length > 0 && (
-        <div style={day.tasks.length ? { borderTop: `1px dashed ${t.border}`, marginTop: 3, paddingTop: 3 } : undefined}>
-          {routine.map(r => {
-            const on = !!day.routine?.[r.id];
+        )}
+        <AddForm placeholder="Add a goal for this week" label="New week goal" onAdd={(text) => setWeek(w => ({ ...w, targets: [...w.targets, { id: uid(), text, done: false }] }))} />
+      </div>
+      {config.metrics.length > 0 && (
+        <div style={section({ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 })}>
+          {config.metrics.map(m => {
+            const v = m.agg === "sum" ? metrics[m.id].total : metrics[m.id].latest;
             return (
-              <div key={r.id} style={{ display: "flex", alignItems: "flex-start", gap, padding: pad }}>
-                <Check t={t} size={box} on={on} color={wm.areaOf(r.area).color} onClick={() => wm.updateDay(s, d => ({ ...d, routine: { ...d.routine, [r.id]: !on } }))} label={`Mark ${r.label} done`} />
-                <span style={{ fontSize: fs, lineHeight: 1.35, color: on ? t.dim : t.sub, textDecoration: on ? "line-through" : "none", minWidth: 0, overflowWrap: "anywhere" }}>{r.label}</span>
+              <div key={m.id} style={{ display: "flex", flexDirection: "column", gap: 4, padding: 10, borderRadius: 12, background: C.wash2, minWidth: 0 }}>
+                <span style={{ fontSize: 11, fontWeight: 600, color: C.ink2 }}>{m.label}</span>
+                <span style={{ fontFamily: DISPLAY, fontSize: 20, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
+                  {m.agg === "sum" || v != null ? fmt(v) : "—"}{m.target != null && <span style={{ fontSize: 12, fontWeight: 500, color: C.ink2 }}> / {fmt(m.target)}</span>}
+                </span>
               </div>
             );
           })}
         </div>
       )}
-      <InlineAdd
-        t={t}
-        panel={panel}
-        areas={areas}
-        label={`Add a task on ${fmtDay(s)}`}
-        onAdd={(text, area) => wm.updateDay(s, d => ({ ...d, tasks: [...d.tasks, { id: uid(), text, area, done: false }] }))}
-      />
+      <div style={section()}>
+        <span style={eyebrow}>Score the week, honestly</span>
+        <div role="radiogroup" aria-label="Week score" style={{ display: "grid", gridTemplateColumns: "repeat(10, minmax(0, 1fr))", gap: 3 }}>
+          {Array.from({ length: 10 }, (_, i) => i + 1).map(s => {
+            const on = week.review?.score === s;
+            return (
+              <button key={s} type="button" role="radio" aria-checked={on} onClick={() => setReview({ score: on ? null : s })}
+                style={{ minHeight: 40, padding: 0, borderRadius: 8, border: on ? 0 : `1px solid ${C.line2}`, background: on ? C.ink : C.white, color: on ? C.white : C.ink, fontFamily: DISPLAY, fontSize: 14, fontWeight: 700, cursor: "pointer" }}>{s}</button>
+            );
+          })}
+        </div>
+        {[["worked", "What worked", true], ["didnt", "What didn't, and why", true], ["next", "One change for next week", false]].map(([k, name, multi]) => (
+          <div key={k} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor={`wm-w-${k}`} style={{ fontSize: 13, fontWeight: 600, color: C.ink2 }}>{name}</label>
+            {multi
+              ? <textarea id={`wm-w-${k}`} value={week.review?.[k] || ""} onChange={(e) => setReview({ [k]: e.target.value })} style={field({ minHeight: 56, padding: "8px 10px", resize: "vertical" })} />
+              : <input id={`wm-w-${k}`} value={week.review?.[k] || ""} onChange={(e) => setReview({ [k]: e.target.value })} style={field()} />}
+          </div>
+        ))}
+      </div>
+      <div style={section({ gap: 8, borderBottom: 0, paddingBottom: 24 })}>
+        <button type="button" disabled={ai.loading} onClick={review} style={btn("ink", { minHeight: 46, ...disabled(ai.loading) })}>
+          {ai.loading ? "Reading your week…" : week.ai ? "Review my week again" : "Review my week with Claude"}
+        </button>
+        {!week.ai && !ai.error && <span style={{ fontSize: 12, lineHeight: 1.45, color: C.ink2 }}>Sends this week's goals, tasks, scoreboard and review for a blunt read on where plan and output diverged.</span>}
+        {ai.error && <span role="alert" style={{ fontSize: 13, color: C.danger }}>Couldn't get a review: {ai.error}</span>}
+        {week.ai && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12, background: C.wash2, borderRadius: 12 }}>
+            <span style={{ fontSize: 14, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{week.ai.text}</span>
+            <span style={{ fontSize: 11, color: C.muted }}>{new Date(week.ai.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}</span>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
 
-// The week's targets, editable in place — the month's right-hand column
-function WeekGoals({ wm, monday, panel = false }) {
-  const { t } = wm;
+// ─── Big picture: one week, lanes down the side, days across ──────────────────
+function BigPicture({ wm, ym, monday, mondays, pickMonday, stepWeek }) {
+  const { today } = wm;
+  const days = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
   const week = { ...EMPTY_WEEK, ...(wm.weeks[monday] || {}) };
-  const fs  = panel ? 13 : 11.5;
-  const box = panel ? 18 : 13;
-  const score = week.review?.score;
-  const patch = (id, p) => wm.setWeek(monday, w => ({ ...w, targets: w.targets.map(x => (x.id === id ? { ...x, ...p } : x)) }));
+  const baseLanes = wm.weekLanes(monday, ym);
+  const unscheduled = week.unscheduled || [];
+  const dayData = days.map(d => wm.getDay(d));
+  const [moving, setMoving] = useState(null);         // { kind: "d" | "u", date?, id, text }
+  const [addingCell, setAddingCell] = useState(null); // "laneId|date"
+  const [editingTarget, setEditingTarget] = useState(null);
+  const [draft, setDraft] = useState("");
+  const [addingLane, setAddingLane] = useState(false);
+  const [copied, setCopied] = useState(null);
 
-  return (
-    <div className={panel ? "wm-daylist-panel" : undefined} style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {week.targets.map(x => (
-        <div key={x.id} className="wm-task" style={{ display: "flex", gap: panel ? 9 : 5, alignItems: "flex-start", padding: panel ? "6px 0" : "2px 0" }}>
-          <Check t={t} size={box} on={!!x.done} onClick={() => patch(x.id, { done: !x.done })} label={`Mark ${x.text} done`} />
-          <InlineText
-            t={t}
-            value={x.text}
-            onSave={v => patch(x.id, { text: v })}
-            style={{ flex: 1, fontSize: fs, lineHeight: 1.35, color: x.done ? t.sub : x.carried ? t.dim : t.text, textDecoration: x.done || x.carried ? "line-through" : "none" }}
-          />
-          <span className="wm-task-actions" style={{ display: "flex", flexShrink: 0 }}>
-            <button aria-label="Delete target" title="Delete" onClick={() => wm.setWeek(monday, w => ({ ...w, targets: w.targets.filter(y => y.id !== x.id) }))} style={iconBtn(t, { fontSize: panel ? 15 : 12, padding: "0 2px" })}>×</button>
-          </span>
+  useEffect(() => { setMoving(null); setAddingCell(null); setEditingTarget(null); setCopied(null); setAddingLane(false); }, [monday]);
+  // A new week starts with the month's default lanes
+  useEffect(() => {
+    if (!wm.weeks[monday]?.lanes && wm.monthLanes(ym).length) {
+      wm.setWeek(monday, w => ({ ...w, lanes: w.lanes || wm.monthLanes(ym).map(l => ({ id: l.id, name: l.name, target: "" })) }));
+    }
+  }, [monday, ym, wm.store.rev]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const lanes = [...baseLanes];
+  const laneIds = new Set(lanes.map(l => l.id));
+  const ensure = (id, date) => { if (id && !laneIds.has(id)) { laneIds.add(id); lanes.push({ id, name: wm.laneName(id, date), target: "" }); } };
+  dayData.forEach((day, i) => day.tasks.forEach(t => { if (isLive(t)) ensure(t.lane, days[i]); }));
+  unscheduled.forEach(u => ensure(u.lane, monday));
+
+  const tasksIn = (laneId, i) => dayData[i].tasks.filter(t => isLive(t) && t.lane === laneId);
+  const perDay = days.map((_, i) => dayData[i].tasks.filter(t => isLive(t) && t.lane && laneIds.has(t.lane)).length);
+  const setThisWeek = (fn) => wm.setWeek(monday, fn);
+  const withLane = (list, lane) => (list.some(l => l.id === lane.id) ? list : [...list, { id: lane.id, name: lane.name, target: "" }]);
+
+  const placeAt = (lane, date) => {
+    const m = moving;
+    setMoving(null);
+    if (m.kind === "d") {
+      const task = wm.getDay(m.date).tasks.find(t => t.id === m.id);
+      if (!task) return;
+      if (date) wm.relocateTask(task, m.date, date, lane.id);
+      else {
+        wm.updateDay(m.date, x => ({ ...x, tasks: x.tasks.filter(t => t.id !== task.id) }));
+        setThisWeek(w => ({ ...w, unscheduled: [...(w.unscheduled || []), { id: task.id, text: task.text, lane: lane.id, done: !!task.done, area: task.area, ...(task.importKey ? { importKey: task.importKey } : {}) }] }));
+      }
+    } else {
+      const item = unscheduled.find(u => u.id === m.id);
+      if (!item) return;
+      if (date) {
+        setThisWeek(w => ({ ...w, unscheduled: (w.unscheduled || []).filter(u => u.id !== item.id) }));
+        wm.updateDay(date, x => ({ ...x, tasks: [...x.tasks, { id: item.id, text: item.text, area: item.area || "business", done: !!item.done, lane: lane.id, ...(item.importKey ? { importKey: item.importKey } : {}) }] }));
+      } else {
+        setThisWeek(w => ({ ...w, unscheduled: (w.unscheduled || []).map(u => (u.id === item.id ? { ...u, lane: lane.id } : u)) }));
+      }
+    }
+  };
+  const deleteMoving = () => {
+    const m = moving;
+    setMoving(null);
+    if (m.kind === "d") wm.updateDay(m.date, x => ({ ...x, tasks: x.tasks.filter(t => t.id !== m.id) }));
+    else setThisWeek(w => ({ ...w, unscheduled: (w.unscheduled || []).filter(u => u.id !== m.id) }));
+  };
+  const pushMoving = () => {
+    const m = moving;
+    setMoving(null);
+    const task = wm.getDay(m.date).tasks.find(t => t.id === m.id);
+    if (task) wm.relocateTask(task, m.date, addDays(m.date, 1), task.lane);
+  };
+
+  // Unfinished lane work from last week
+  const prevMonday = addDays(monday, -7);
+  const prevWeek = wm.weeks[prevMonday] || {};
+  const leftovers = [];
+  Array.from({ length: 7 }, (_, i) => addDays(prevMonday, i)).forEach(d => wm.getDay(d).tasks.forEach(t => { if (t.lane && !t.done && isLive(t)) leftovers.push({ t, d }); }));
+  (prevWeek.unscheduled || []).forEach(u => { if (!u.done) leftovers.push({ u }); });
+  const copyLeftovers = () => {
+    const prevLanes = prevWeek.lanes || [];
+    setThisWeek(w => {
+      let list = w.lanes || baseLanes;
+      leftovers.forEach(x => {
+        const id = x.t ? x.t.lane : x.u.lane;
+        list = withLane(list, prevLanes.find(l => l.id === id) || { id, name: wm.laneName(id, prevMonday) });
+      });
+      return { ...w, lanes: list };
+    });
+    leftovers.forEach(x => {
+      if (x.t) wm.moveTask(x.t, x.d, monday);
+      else {
+        wm.setWeek(prevMonday, w => ({ ...w, unscheduled: (w.unscheduled || []).filter(u => u.id !== x.u.id) }));
+        wm.updateDay(monday, day => ({ ...day, tasks: [...day.tasks, { id: x.u.id, text: x.u.text, area: x.u.area || "business", done: false, lane: x.u.lane, ...(x.u.importKey ? { importKey: x.u.importKey } : {}) }] }));
+      }
+    });
+    setCopied(leftovers.length);
+  };
+
+  const hints = [];
+  const idle = lanes.filter(l => l.target && !days.some((_, i) => tasksIn(l.id, i).length));
+  if (idle.length) idle.forEach(l => hints.push({ t: `${title1(l.name)} has a target but isn't on any day`, bad: true }));
+  else hints.push({ t: "Every lane with a target is on at least one day", bad: false });
+  const heavy = days.filter((d, i) => perDay[i] >= 4 && wm.dwHours(d) <= 2);
+  hints.push(heavy.length
+    ? { t: `${heavy.length} ${heavy.length === 1 ? "day carries" : "days carry"} 4+ tasks on 2h of business time: ${heavy.map(d => WEEKDAYS[weekdayIx(d)].slice(0, 3)).join(", ")}`, bad: true }
+    : { t: "No weekday is overloaded", bad: false });
+  hints.push(perDay[6] <= 1 ? { t: "Sunday stays light", bad: false } : { t: `Sunday has ${perDay[6]} tasks`, bad: true });
+
+  const chip = (task, where) => {
+    const isMoving = moving && moving.id === task.id;
+    const toggle = () => (where.kind === "d"
+      ? wm.patchTask(where.date, task.id, { done: !task.done })
+      : setThisWeek(w => ({ ...w, unscheduled: (w.unscheduled || []).map(u => (u.id === task.id ? { ...u, done: !u.done } : u)) })));
+    return (
+      <div key={task.id} style={{ display: "grid", gridTemplateColumns: "16px 1fr", gap: 6, alignItems: "start", padding: 7, borderRadius: 8, background: task.done ? C.mist : C.wash2, border: isMoving ? `2px solid ${C.ink}` : `1px ${where.kind === "u" ? "dashed" : "solid"} ${task.done ? C.mistLine : C.line2}` }}>
+        <input type="checkbox" aria-label={`Done: ${task.text}`} checked={!!task.done} onChange={toggle} style={{ width: 14, height: 14, margin: "2px 0 0" }} />
+        <button type="button" aria-pressed={isMoving} aria-label={`Move ${task.text}`}
+          onClick={() => { setMoving(isMoving ? null : { ...where, id: task.id, text: task.text }); setAddingCell(null); setEditingTarget(null); }}
+          style={{ padding: 0, border: 0, background: "transparent", textAlign: "left", fontSize: 12, fontWeight: 600, lineHeight: 1.3, cursor: "pointer", color: task.done ? C.muted : C.ink, textDecoration: task.done ? "line-through" : "none", overflowWrap: "anywhere", minWidth: 0 }}>
+          {task.text}{task.rolled ? `  ↻${task.rolled}` : ""}
+        </button>
+      </div>
+    );
+  };
+  const dropHere = (lane, date, isSource) => (moving && !isSource ? (
+    <button type="button" onClick={() => placeAt(lane, date)} style={{ minHeight: 32, borderRadius: 8, border: `2px dashed ${C.ink}`, background: C.mist, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
+      {date ? "Move here" : "Not on a day"}
+    </button>
+  ) : null);
+  const addTask = (lane, date) => {
+    const v = draft.trim();
+    if (v) wm.updateDay(date, x => ({ ...x, tasks: [...x.tasks, { id: uid(), text: v, area: "business", done: false, lane: lane.id }] }));
+    setAddingCell(null);
+    setDraft("");
+  };
+  const saveTarget = (lane) => {
+    const v = draft.trim();
+    setThisWeek(w => {
+      const list = w.lanes || baseLanes;
+      return { ...w, lanes: list.some(l => l.id === lane.id) ? list.map(l => (l.id === lane.id ? { ...l, target: v } : l)) : [...list, { id: lane.id, name: lane.name, target: v }] };
+    });
+    setEditingTarget(null);
+    setDraft("");
+  };
+
+  const cols = "220px repeat(7, minmax(0, 1fr))";
+  const mini = { minWidth: 0, minHeight: 34, padding: "0 8px", borderRadius: 8, border: `1px solid ${C.ink}`, fontSize: 13 };
+  return (<>
+    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", justifyContent: "space-between", gap: "10px 16px" }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <span style={eyebrow}>{MONTHS[Number(ym.slice(5)) - 1]} big picture</span>
+        <h2 style={{ ...h2, fontSize: 32, lineHeight: 1 }}>Week {isoWeek(monday)} · {shortDate(monday)} – {shortDate(days[6])}</h2>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <div role="group" aria-label="Week" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+          {mondays.map(mon => {
+            const on = mon === monday;
+            return (
+              <button key={mon} type="button" aria-pressed={on} onClick={() => pickMonday(mon)}
+                style={{ minHeight: 36, padding: "0 12px", borderRadius: 999, border: on ? `1.5px solid ${C.ink}` : `1px solid ${C.line2}`, background: on ? C.ink : C.white, color: on ? C.white : C.ink, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+                Wk {isoWeek(mon)}{mondayOf(today) === mon ? " · now" : ""}
+              </button>
+            );
+          })}
         </div>
-      ))}
-      <InlineAdd t={t} panel={panel} label={`Add a goal for week ${isoWeek(monday)}`} onAdd={text => wm.setWeek(monday, w => ({ ...w, targets: [...w.targets, { id: uid(), text, done: false }] }))} />
-      <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: panel ? 10 : 6, flexWrap: "wrap" }}>
-        {score && <span style={{ fontSize: 11, fontWeight: 800, color: score >= 8 ? "#22c55e" : score >= 5 ? "#f59e0b" : "#ef4444" }}>{score}/10</span>}
-        <button onClick={() => wm.openWeek(monday)} style={{ background: "none", border: "none", color: t.sub, fontSize: 11, cursor: "pointer", padding: 0, fontFamily: "inherit", textDecoration: "underline", textUnderlineOffset: 2 }}>
-          {score ? "Review" : "Review week"}
+        <StepBtn left label="Previous week" onClick={() => stepWeek(-1)} />
+        <StepBtn label="Next week" onClick={() => stepWeek(1)} />
+        <button type="button" disabled={!leftovers.length || copied != null} onClick={copyLeftovers} style={btn("outline", { minHeight: 36, fontSize: 13, ...disabled(!leftovers.length && copied == null) })}>
+          {copied != null ? `Copied ${copied} unfinished from week ${isoWeek(prevMonday)}` : leftovers.length ? `Copy ${leftovers.length} unfinished from week ${isoWeek(prevMonday)}` : `Nothing unfinished in week ${isoWeek(prevMonday)}`}
         </button>
       </div>
     </div>
-  );
-}
-
-// ─── Month view ───────────────────────────────────────────────────────────────
-// The spreadsheet's month page: every day's list visible and editable in the
-// grid, the week's goals beside each row, objectives and notes underneath.
-// On a phone the grid shrinks to colours and the tapped day opens below it.
-const ROUTINE_KEY = "wm-month-routine"; // UI-only
-
-function MonthView({ wm, date, setDate, openDay }) {
-  const { t } = wm;
-  const y  = Number(date.slice(0, 4));
-  const m0 = Number(date.slice(5, 7)) - 1;
-  const mk = monthOf(date);
-  const n  = daysInMonth(y, m0);
-  const first = `${mk}-01`;
-  const cells = [...Array(weekdayIx(first)).fill(null), ...Array.from({ length: n }, (_, i) => `${mk}-${pad(i + 1)}`)];
-  while (cells.length % 7) cells.push(null);
-  const rows  = Array.from({ length: cells.length / 7 }, (_, i) => cells.slice(i * 7, i * 7 + 7));
-  const month = { ...EMPTY_MONTH, ...(wm.months[mk] || {}) };
-  const setMonth = (fn) => wm.setMonth(mk, fn);
-
-  const [picked, setPicked] = useState(null);
-  const sel = picked && monthOf(picked) === mk ? picked : monthOf(wm.today) === mk ? wm.today : first;
-  const [showRoutine, setShowRoutine] = useState(() => { try { return localStorage.getItem(ROUTINE_KEY) !== "0"; } catch { return true; } });
-  const toggleRoutine = () => {
-    const next = !showRoutine;
-    setShowRoutine(next);
-    try { localStorage.setItem(ROUTINE_KEY, next ? "1" : "0"); } catch {}
-  };
-
-  const counts = Object.fromEntries(wm.ratings.map(r => [r.id, 0]));
-  let taskDone = 0, taskTotal = 0;
-  cells.forEach(s => {
-    if (!s) return;
-    const d = wm.getDay(s);
-    if (d.rating && counts[d.rating] != null) counts[d.rating]++;
-    d.tasks.filter(isLiveTask).forEach(x => { taskTotal++; if (x.done) taskDone++; });
-  });
-
-  return (
-    <div>
-      <NavRow
-        t={t}
-        label={`${MONTH_NAMES[m0]} ${y}`}
-        sub={`${taskDone}/${taskTotal} tasks done · ${wm.ratings.filter(r => counts[r.id]).map(r => `${counts[r.id]} ${r.id}`).join(" · ") || "no days rated yet"}`}
-        onPrev={() => setDate(toKey(new Date(y, m0 - 1, 1)))}
-        onNext={() => setDate(toKey(new Date(y, m0 + 1, 1)))}
-        right={
-          <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={toggleRoutine} aria-pressed={showRoutine} style={btnStyle(t)}>{showRoutine ? "Hide routine" : "Show routine"}</button>
-            {monthOf(wm.today) !== mk && <button onClick={() => setDate(wm.today)} style={btnStyle(t)}>This month</button>}
-          </div>
-        }
-      />
-
-      <div className="wm-month" style={{ marginBottom: 16 }}>
-        {[...WEEKDAYS, "Weekly goals"].map((d, i) => (
-          <div key={d} className={i === 7 ? "wm-weekcol" : undefined} style={{ fontSize: 10, color: t.sub, letterSpacing: 1.5, fontWeight: 700, padding: "0 4px 4px" }}>{d.toUpperCase()}</div>
-        ))}
-        {rows.map((row, ri) => {
-          const monday = mondayOf(row.find(Boolean));
-          return [
-            ...row.map((s, ci) => {
-              if (!s) return <div key={`e${ri}-${ci}`} style={{ background: t.empty, borderRadius: 10, opacity: 0.45 }} />;
-              const d   = wm.getDay(s);
-              const st  = dayStats(d, wm.routineFor(s));
-              const r   = wm.ratingById(d.rating);
-              const pct = s <= wm.today || st.done > 0 ? st.pct : null;
-              return (
-                <div
-                  key={s}
-                  onClick={() => setPicked(s)}
-                  className={`wm-daycell${s === sel ? " is-sel" : ""}`}
-                  style={{
-                    background: r ? r.color + (t.dark ? "26" : "3a") : t.card,
-                    border: `1px solid ${s === wm.today ? t.text : r ? r.color + "66" : t.border}`,
-                    borderRadius: 10, padding: "7px 8px 8px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <button
-                      className="wm-daynum"
-                      onClick={() => openDay(s)}
-                      aria-label={`Open ${fmtDay(s)}`}
-                      title="Open this day"
-                      style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 14, fontWeight: 800, color: t.text, fontFamily: "inherit", fontVariantNumeric: "tabular-nums" }}
-                    >{fromKey(s).getDate()}</button>
-                    <RatingDot wm={wm} s={s} />
-                    <span style={{ flex: 1 }} />
-                    {pct != null && <span className="wm-cell-pct" style={{ fontSize: 10, color: t.sub, fontVariantNumeric: "tabular-nums" }}>{Math.round(pct * 100)}%</span>}
-                  </div>
-                  <div className="wm-cell-body"><DayList wm={wm} s={s} showRoutine={showRoutine} /></div>
-                </div>
-              );
-            }),
-            <div key={`w${ri}`} className="wm-weekcol wm-weekgoals" style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 10, padding: "8px 9px", minWidth: 0 }}>
-              <div style={{ fontSize: 10, color: t.sub, fontWeight: 700, letterSpacing: 1, marginBottom: 4 }}>WEEK {isoWeek(monday)}</div>
-              <WeekGoals wm={wm} monday={monday} />
-            </div>,
-          ];
-        })}
+    <span style={{ fontSize: 14, lineHeight: 1.5, color: C.ink2, maxWidth: 920 }}>
+      Nothing is locked: tap a task to move it to another day or lane, tap a target to rewrite it, and add or tick things off whenever the week changes. Every task here shows up on that day in Calendar.
+    </span>
+    {moving && (
+      <div role="status" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 14, background: C.ink, color: C.white }}>
+        <span style={{ fontSize: 14, fontWeight: 700, flex: "1 1 260px" }}>Moving "{moving.text}". Tap any cell to put it there.</span>
+        {moving.kind === "d" && <button type="button" onClick={pushMoving} style={btn("white", { minHeight: 36 })}>Push to next day</button>}
+        <button type="button" onClick={deleteMoving} style={btn("outline", { minHeight: 36, color: C.white, borderColor: "rgba(255,255,255,.5)" })}>Delete</button>
+        <button type="button" onClick={() => setMoving(null)} style={btn("outline", { minHeight: 36, color: C.white, borderColor: "rgba(255,255,255,.5)" })}>Cancel</button>
       </div>
-
-      {/* Phone: the tapped day and its week, full size */}
-      <div className="wm-month-panel">
-        <Card
-          t={t}
-          title={fmtDay(sel, { weekday: "long", day: "numeric", month: "long" }).toUpperCase()}
-          right={<button onClick={() => openDay(sel)} style={btnStyle(t, "ghost", { padding: "4px 9px", fontSize: 11 })}>Open day</button>}
-        >
-          <RatingChips wm={wm} s={sel} small />
-          <div style={{ height: 8 }} />
-          <DayList key={sel} wm={wm} s={sel} panel showRoutine={showRoutine} />
-        </Card>
-        <Card t={t} title={`WEEK ${isoWeek(sel)} GOALS`}>
-          <WeekGoals key={mondayOf(sel)} wm={wm} monday={mondayOf(sel)} panel />
-        </Card>
-      </div>
-
-      <div className="wm-grid2" style={{ marginTop: 16 }}>
-        <Card t={t} title="MAIN OBJECTIVES" right={<span style={{ fontSize: 11, color: t.sub }}>{month.objectives.filter(x => x.done).length}/{month.objectives.length}</span>}>
-          {month.objectives.length === 0 && <div style={{ fontSize: 13, color: t.dim }}>What must be true by the end of {MONTH_NAMES[m0]}?</div>}
-          {month.objectives.map(x => (
-            <div key={x.id} style={{ display: "flex", alignItems: "center", gap: 9, padding: "7px 0", borderBottom: `1px solid ${t.rowSep}` }}>
-              <Check t={t} on={!!x.done} onClick={() => setMonth(mo => ({ ...mo, objectives: mo.objectives.map(o => (o.id === x.id ? { ...o, done: !o.done } : o)) }))} label={`Mark ${x.text} done`} />
-              <InlineText
-                t={t}
-                value={x.text}
-                onSave={v => setMonth(mo => ({ ...mo, objectives: mo.objectives.map(o => (o.id === x.id ? { ...o, text: v } : o)) }))}
-                style={{ flex: 1, fontSize: 13, color: x.done ? t.sub : t.text, textDecoration: x.done ? "line-through" : "none" }}
-              />
-              <button aria-label="Delete objective" onClick={() => setMonth(mo => ({ ...mo, objectives: mo.objectives.filter(o => o.id !== x.id) }))} style={iconBtn(t)}>×</button>
-            </div>
+    )}
+    <div style={{ overflowX: "auto" }}>
+      <div style={{ minWidth: 1080, borderTop: `2px solid ${C.ink}` }}>
+        <div style={{ display: "grid", gridTemplateColumns: cols, borderBottom: `1px solid ${C.ink}` }}>
+          <span style={{ padding: 10, fontSize: 12, fontWeight: 700 }}>Lane · week target</span>
+          {days.map((d, i) => (
+            <span key={d} style={{ padding: 10, display: "flex", flexDirection: "column", gap: 2, background: d === today ? C.mist : "transparent" }}>
+              <span style={{ fontSize: 12, fontWeight: 700 }}>{WEEKDAYS[i].slice(0, 3)} {fromKey(d).getDate()}{monthOf(d) !== ym ? ` ${MON3[fromKey(d).getMonth()]}` : ""}{d === today ? " · today" : ""}</span>
+              <span style={{ fontSize: 11, color: perDay[i] >= 4 ? C.danger : C.muted }}>{perDay[i]} {perDay[i] === 1 ? "task" : "tasks"} · {fmt(wm.dwHours(d))}h</span>
+            </span>
           ))}
-          <AddRow t={t} placeholder="Add an objective…" onAdd={text => setMonth(mo => ({ ...mo, objectives: [...mo.objectives, { id: uid(), text, done: false }] }))} />
-        </Card>
-        <Card t={t} title="NOTES & LESSONS">
-          <NoteArea t={t} rows={7} value={month.notes} onChange={v => setMonth(mo => ({ ...mo, notes: v }))} placeholder="What did this month teach you?" />
-        </Card>
-      </div>
-    </div>
-  );
-}
-
-// ─── Year view ────────────────────────────────────────────────────────────────
-// The dashboard page: each quarter's goals beside its three months of days,
-// with the mission, key, day tally and rules alongside.
-function GoalEditor({ wm, goal }) {
-  const { t, areas, config } = wm;
-  const linked = config.metrics.find(m => m.id === goal.metricId);
-  const small  = { padding: "4px 9px", fontSize: 11 };
-  return (
-    <div style={{ padding: "2px 0 12px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
-      <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-        {[["open", "Open"], ["hit", "Hit"], ["missed", "Missed"]].map(([id, label]) => (
-          <button key={id} onClick={() => wm.patchGoal(goal.id, { status: id })} aria-pressed={goal.status === id} style={btnStyle(t, goal.status === id ? "solid" : "ghost", small)}>{label}</button>
-        ))}
-        {goal.status !== "moved" && (() => {
-          const n = wm.nextQuarterFor(goal);
-          return <button onClick={() => wm.moveGoalToNextQuarter(goal)} style={btnStyle(t, "ghost", small)}>Move to Q{n.q}{n.year !== goal.year ? ` ${n.year}` : ""}</button>;
-        })()}
-        <span style={{ flex: 1 }} />
-        <button onClick={() => wm.deleteGoal(goal.id)} style={btnStyle(t, "ghost", { ...small, color: "#ef4444" })}>Delete</button>
-      </div>
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <AreaPicker value={goal.area} areas={areas} onChange={a => wm.patchGoal(goal.id, { area: a })} />
-        <input value={goal.title} onChange={e => wm.patchGoal(goal.id, { title: e.target.value })} aria-label="Goal" style={inputStyle(t, { flex: 1, padding: "5px 8px", fontSize: 12 })} />
-      </div>
-      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 11, color: t.sub }}>
-        <span>From</span>
-        <NumberField t={t} width={64} value={goal.start} placeholder="0" onSave={v => wm.patchGoal(goal.id, { start: v })} />
-        <span>to</span>
-        <NumberField t={t} width={64} value={goal.target} placeholder="target" onSave={v => wm.patchGoal(goal.id, { target: v })} />
-        <input value={goal.unit || ""} onChange={e => wm.patchGoal(goal.id, { unit: e.target.value })} placeholder="unit" aria-label="Unit" style={inputStyle(t, { width: 60, padding: "6px 8px", fontSize: 12 })} />
-        {goal.target != null && !linked && (
-          <>
-            <span>now</span>
-            <NumberField t={t} width={64} value={goal.current} onSave={v => wm.patchGoal(goal.id, { current: v })} />
-          </>
-        )}
-        <select value={goal.metricId || ""} onChange={e => wm.patchGoal(goal.id, { metricId: e.target.value || null })} aria-label="Progress source" style={inputStyle(t, { width: "auto", padding: "5px 6px", fontSize: 11 })}>
-          <option value="">Update by hand</option>
-          {config.metrics.map(m => <option key={m.id} value={m.id}>Auto from {m.label}</option>)}
-        </select>
-      </div>
-    </div>
-  );
-}
-
-function GoalLine({ wm, goal, open, onToggle }) {
-  const { t } = wm;
-  const prog = wm.goalProgress(goal);
-  const area = wm.areaOf(goal.area);
-  const st   = goal.status;
-  const tag  = { hit: ["HIT", "#22c55e"], missed: ["MISSED", "#ef4444"], moved: ["MOVED ON", "#f59e0b"] }[st];
-  return (
-    <div style={{ borderBottom: `1px solid ${t.rowSep}` }}>
-      <button
-        onClick={onToggle}
-        aria-expanded={open}
-        style={{ display: "flex", gap: 9, width: "100%", textAlign: "left", background: "none", border: "none", padding: "8px 0", cursor: "pointer", fontFamily: "inherit", alignItems: "stretch" }}
-      >
-        <span style={{ width: 3, borderRadius: 2, background: area.color, flexShrink: 0 }} />
-        <span style={{ flex: 1, minWidth: 0 }}>
-          <span style={{ display: "flex", gap: 6, alignItems: "baseline", flexWrap: "wrap" }}>
-            <span style={{ fontSize: 13, fontWeight: 600, lineHeight: 1.35, overflowWrap: "anywhere", color: st === "open" ? t.text : st === "missed" ? "#ef4444" : t.sub, textDecoration: st === "hit" || st === "moved" ? "line-through" : "none" }}>
-              {goal.title || "Untitled goal"}
-            </span>
-            {goal.slips > 0 && <span style={{ fontSize: 10, fontWeight: 700, color: "#f59e0b" }}>slipped ×{goal.slips}</span>}
-          </span>
-          {goal.target != null && (
-            <span style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 5 }}>
-              <span style={{ flex: 1 }}><Bar t={t} pct={prog.pct} color={area.color} h={3} /></span>
-              <span style={{ fontSize: 10.5, color: t.sub, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{prog.text}</span>
-            </span>
-          )}
-        </span>
-        {tag && <span style={{ fontSize: 9.5, fontWeight: 800, letterSpacing: 1, color: tag[1], flexShrink: 0, paddingTop: 3 }}>{tag[0]}</span>}
-      </button>
-      {open && <GoalEditor wm={wm} goal={goal} />}
-    </div>
-  );
-}
-
-function AddGoal({ wm, year, q, onDone }) {
-  const { t, areas, config } = wm;
-  const [title, setTitle] = useState("");
-  const [area, setArea]   = useState(areas[0]?.id);
-  const [nums, setNums]   = useState({ start: "", target: "", unit: "", metricId: "" });
-
-  const submit = () => {
-    const v = title.trim();
-    if (!v) return;
-    wm.setGoals([...wm.goals, {
-      id: uid(), year, q, area, title: v, status: "open", slips: 0,
-      start: num(nums.start), target: num(nums.target), unit: nums.unit.trim(), current: null, metricId: nums.metricId || null,
-    }]);
-    onDone?.();
-  };
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <AreaPicker value={area} areas={areas} onChange={setArea} />
-        <input
-          autoFocus
-          value={title}
-          onChange={e => setTitle(e.target.value)}
-          onKeyDown={e => { if (e.key === "Enter") submit(); if (e.key === "Escape") onDone?.(); }}
-          placeholder={`A Q${q} goal…`}
-          aria-label={`New Q${q} goal`}
-          style={inputStyle(t, { flex: 1 })}
-        />
-      </div>
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", paddingLeft: 24, alignItems: "center" }}>
-        <input value={nums.start} onChange={e => setNums({ ...nums, start: e.target.value })} placeholder="From (optional)" inputMode="decimal" aria-label="Start value" style={inputStyle(t, { width: 116, padding: "6px 8px", fontSize: 12 })} />
-        <input value={nums.target} onChange={e => setNums({ ...nums, target: e.target.value })} placeholder="Target" inputMode="decimal" aria-label="Target value" style={inputStyle(t, { width: 76, padding: "6px 8px", fontSize: 12 })} />
-        <input value={nums.unit} onChange={e => setNums({ ...nums, unit: e.target.value })} placeholder="Unit" aria-label="Unit" style={inputStyle(t, { width: 64, padding: "6px 8px", fontSize: 12 })} />
-        <select value={nums.metricId} onChange={e => setNums({ ...nums, metricId: e.target.value })} aria-label="Progress source" style={inputStyle(t, { width: "auto", padding: "5px 6px", fontSize: 12 })}>
-          <option value="">Update by hand</option>
-          {config.metrics.map(m => <option key={m.id} value={m.id}>Auto from {m.label}</option>)}
-        </select>
-        <span style={{ flex: 1 }} />
-        <button onClick={() => onDone?.()} style={btnStyle(t, "ghost", { padding: "6px 10px" })}>Cancel</button>
-        <button onClick={submit} style={btnStyle(t, "solid", { padding: "6px 12px" })}>Add goal</button>
-      </div>
-    </div>
-  );
-}
-
-function MiniMonth({ wm, y, m0, openDay }) {
-  const { t } = wm;
-  const mk    = `${y}-${pad(m0 + 1)}`;
-  const first = `${mk}-01`;
-  return (
-    <div style={{ minWidth: 0 }}>
-      <button
-        onClick={() => wm.openMonth(first)}
-        title={`Open ${MONTH_NAMES[m0]}`}
-        style={{ background: "none", border: "none", padding: "0 0 6px", cursor: "pointer", fontSize: 11, fontWeight: 800, letterSpacing: 2, color: monthOf(wm.today) === mk ? t.text : t.sub, fontFamily: "inherit" }}
-      >{MONTH_SHORT[m0]}</button>
-      <div className="wm-mini">
-        {WEEKDAYS.map((d, i) => <div key={i} className="wm-mini-wd" style={{ fontSize: 8.5, color: t.dim, textAlign: "center", fontWeight: 700 }}>{d[0]}</div>)}
-        {Array.from({ length: weekdayIx(first) }, (_, i) => <div key={`l${i}`} />)}
-        {Array.from({ length: daysInMonth(y, m0) }, (_, i) => {
-          const s   = `${mk}-${pad(i + 1)}`;
-          const r   = wm.ratingById(wm.getDay(s).rating);
-          const fut = s > wm.today;
+        </div>
+        {lanes.length === 0 && <div style={{ padding: 16, fontSize: 14, color: C.ink2, borderBottom: `1px solid ${C.line}` }}>No lanes for {MONTHS[Number(ym.slice(5)) - 1]} yet. Add one below, or set the month's lanes in Setup.</div>}
+        {lanes.map(lane => {
+          const onDays = days.filter((_, i) => tasksIn(lane.id, i).length).length;
+          let laneDone = 0, laneTotal = 0;
+          days.forEach((_, i) => tasksIn(lane.id, i).forEach(t => { laneTotal++; if (t.done) laneDone++; }));
+          const waiting = unscheduled.filter(u => u.lane === lane.id);
+          const editing = editingTarget === lane.id;
           return (
-            <button
-              key={s}
-              onClick={() => openDay(s)}
-              className="wm-mini-day"
-              title={`${fmtDay(s)}${r ? ` · ${r.label}` : ""}`}
-              aria-label={`${fmtDay(s)}${r ? `, ${r.label}` : ""}`}
-              style={{
-                background: r ? r.color : fut ? "transparent" : t.empty,
-                color: r ? "#0a0a0a" : fut ? t.dim : t.sub,
-                border: s === wm.today ? `1.5px solid ${t.text}` : `1px solid ${fut ? t.border : "transparent"}`,
-                fontWeight: r ? 700 : 500,
-              }}
-            >{i + 1}</button>
+            <div key={lane.id} style={{ display: "grid", gridTemplateColumns: cols, borderBottom: `1px solid ${C.line}` }}>
+              <div style={{ background: C.wash2, padding: 12, display: "flex", flexDirection: "column", gap: 4, minWidth: 0, borderRight: `1px solid ${C.line}` }}>
+                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: ".06em", textTransform: "uppercase", color: C.ink2 }}>{lane.name}{lane.weekOnly ? " · this week" : ""}</span>
+                {editing ? (
+                  <form onSubmit={(e) => { e.preventDefault(); saveTarget(lane); }} style={{ display: "flex", gap: 4 }}>
+                    <input aria-label={`Week target for ${lane.name}`} autoFocus value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setEditingTarget(null); }} style={{ ...mini, flex: 1, fontWeight: 700 }} />
+                    <button type="submit" style={btn("ink", { minHeight: 34, padding: "0 10px", fontSize: 12 })}>OK</button>
+                  </form>
+                ) : (
+                  <button type="button" onClick={() => { setEditingTarget(lane.id); setDraft(lane.target || ""); setMoving(null); setAddingCell(null); }}
+                    style={{ padding: 0, border: 0, background: "transparent", textAlign: "left", fontFamily: DISPLAY, fontSize: 15, fontWeight: 700, lineHeight: 1.3, cursor: "text", color: lane.target ? C.ink : C.muted, overflowWrap: "anywhere" }}>
+                    {lane.target || "Tap to set a target"}
+                  </button>
+                )}
+                <span style={{ fontSize: 11, fontWeight: 600, color: onDays === 0 ? C.danger : C.ink2 }}>
+                  {onDays === 0 ? "Not on any day yet" : `On ${onDays} ${onDays === 1 ? "day" : "days"} · ${laneDone}/${laneTotal} done`}
+                </span>
+                {(waiting.length > 0 || moving?.kind === "d") && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                    {waiting.length > 0 && <span style={{ fontSize: 11, fontWeight: 600, color: C.muted }}>Not on a day yet · {waiting.length}</span>}
+                    {waiting.map(u => chip(u, { kind: "u" }))}
+                    {dropHere(lane, null, false)}
+                  </div>
+                )}
+              </div>
+              {days.map((d, i) => {
+                const cellKey = `${lane.id}|${d}`;
+                const adding = addingCell === cellKey;
+                const isSource = moving?.kind === "d" && moving.date === d && tasksIn(lane.id, i).some(t => t.id === moving.id);
+                return (
+                  <div key={d} style={{ padding: 8, minHeight: 88, display: "flex", flexDirection: "column", gap: 6, minWidth: 0, borderRight: `1px solid ${C.line}`, background: i >= 5 ? C.wash2 : C.white }}>
+                    {tasksIn(lane.id, i).map(t => chip(t, { kind: "d", date: d }))}
+                    {dropHere(lane, d, isSource)}
+                    {adding && (
+                      <form onSubmit={(e) => { e.preventDefault(); addTask(lane, d); }} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <input aria-label={`New task for ${lane.name} on ${longDate(d)}`} autoFocus placeholder="Task" value={draft} onChange={(e) => setDraft(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === "Escape") setAddingCell(null); }} style={{ ...mini, fontSize: 12 }} />
+                        <button type="submit" style={btn("ink", { minHeight: 30, fontSize: 12 })}>Add</button>
+                      </form>
+                    )}
+                    {!moving && !adding && (
+                      <button type="button" aria-label={`Add a task for ${lane.name} on ${longDate(d)}`} onClick={() => { setAddingCell(cellKey); setDraft(""); setEditingTarget(null); }}
+                        style={{ alignSelf: "center", marginTop: "auto", width: 30, height: 30, borderRadius: 999, border: `1px dashed ${C.line2}`, background: "transparent", color: C.muted, fontSize: 16, cursor: "pointer", padding: 0 }}>+</button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           );
         })}
-      </div>
-    </div>
-  );
-}
-
-function QuarterBand({ wm, year, q, currentQ, openDay }) {
-  const { t, config } = wm;
-  const [openGoal, setOpenGoal] = useState(null);
-  const [adding, setAdding]     = useState(false);
-  const [qs, qe]  = quarterRange(year, q);
-  const goals     = wm.goals.filter(g => g.year === year && g.q === q);
-  const ended     = qe < wm.today;
-  const isNow     = q === currentQ;
-  const pending   = ended ? goals.filter(g => g.status === "open").length : 0;
-  const hit       = goals.filter(g => g.status === "hit").length;
-  const daysLeft  = isNow ? Math.round((fromKey(qe) - fromKey(wm.today)) / 86400000) : null;
-  const noteKey   = `${year}-Q${q}`;
-  const note      = config.quarterNotes?.[noteKey] || "";
-
-  return (
-    <section className="wm-qband" style={{ background: t.card, border: `1px solid ${isNow ? "#22c55e66" : t.border}`, borderRadius: 14, padding: 16 }}>
-      <div style={{ minWidth: 0 }}>
-        <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 4 }}>
-          <h3 style={{ margin: 0, fontSize: 22, fontWeight: 800, letterSpacing: -0.5, color: t.text }}>Q{q}</h3>
-          <span style={{ fontSize: 10, color: t.sub, letterSpacing: 2, fontWeight: 700 }}>{MONTH_SHORT[q * 3 - 3]}–{MONTH_SHORT[q * 3 - 1]}</span>
-          <span style={{ flex: 1 }} />
-          <span style={{ fontSize: 11, fontWeight: 700, color: isNow ? "#22c55e" : t.sub }}>
-            {isNow ? `NOW · ${daysLeft}d left` : ended ? `${hit}/${goals.length} hit` : qs > wm.today ? "AHEAD" : ""}
-          </span>
-        </div>
-        {pending > 0 && <div style={{ fontSize: 11.5, color: "#f59e0b", margin: "2px 0 4px", lineHeight: 1.4 }}>{pending} goal{pending > 1 ? "s" : ""} still open. Tap each one: hit, missed, or move on.</div>}
-        {goals.length === 0 && !adding && <div style={{ fontSize: 13, color: t.dim, padding: "6px 0" }}>No goals for Q{q} yet.</div>}
-        {goals.map(g => <GoalLine key={g.id} wm={wm} goal={g} open={openGoal === g.id} onToggle={() => setOpenGoal(o => (o === g.id ? null : g.id))} />)}
-        {adding
-          ? <AddGoal wm={wm} year={year} q={q} onDone={() => setAdding(false)} />
-          : <button onClick={() => setAdding(true)} style={{ background: "none", border: "none", color: t.sub, fontSize: 12, cursor: "pointer", padding: "8px 0 2px", fontFamily: "inherit" }}>+ Add goal</button>}
-        <textarea
-          className="wm-ghost"
-          value={note}
-          onChange={e => wm.setConfig({ quarterNotes: { ...config.quarterNotes, [noteKey]: e.target.value } })}
-          placeholder="Quarter thesis (optional)"
-          aria-label={`Q${q} note`}
-          rows={Math.max(1, Math.min(4, Math.ceil(note.length / 55)))}
-          style={{ marginTop: 6, width: "100%", resize: "vertical", background: "transparent", color: t.sub, fontSize: 12, fontStyle: "italic", lineHeight: 1.5, fontFamily: "inherit", borderRadius: 8, padding: "6px 8px", outline: "none", display: "block" }}
-        />
-      </div>
-      <div className="wm-qmonths">
-        {[0, 1, 2].map(i => <MiniMonth key={i} wm={wm} y={year} m0={q * 3 - 3 + i} openDay={openDay} />)}
-      </div>
-    </section>
-  );
-}
-
-function YearView({ wm, year, setDate, openDay }) {
-  const { t, config, ratings } = wm;
-  const today    = wm.today;
-  const thisYear = Number(today.slice(0, 4));
-  const currentQ = thisYear === year ? quarterOf(today) : 0;
-
-  const counts = Object.fromEntries(ratings.map(r => [r.id, 0]));
-  let unrated = 0, best = 0, run = 0;
-  for (let m0 = 0; m0 < 12; m0++) {
-    for (let d = 1; d <= daysInMonth(year, m0); d++) {
-      const s = `${year}-${pad(m0 + 1)}-${pad(d)}`;
-      if (s > today) break;
-      const r = wm.getDay(s).rating;
-      if (r && counts[r] != null) counts[r]++;
-      else if (s < today) unrated++;
-      // Rest and away days neither extend nor break a streak; an unrated today doesn't break it yet
-      if (r === "won") { run++; best = Math.max(best, run); }
-      else if (r !== "rest" && r !== "away" && s !== today) run = 0;
-    }
-  }
-
-  const [newRule, setNewRule] = useState("");
-  const addRule = () => { const v = newRule.trim(); if (!v) return; wm.setConfig({ rules: [...config.rules, v] }); setNewRule(""); };
-
-  return (
-    <div>
-      <NavRow
-        t={t}
-        label={`${year}`}
-        sub={currentQ ? `Q${currentQ} · ${Math.max(0, Math.round((new Date(year, 11, 31) - fromKey(today)) / 86400000))} days left in the year` : null}
-        onPrev={() => setDate(`${year - 1}-01-01`)}
-        onNext={() => setDate(`${year + 1}-01-01`)}
-        right={thisYear !== year && <button onClick={() => setDate(today)} style={btnStyle(t)}>This year</button>}
-      />
-
-      <div className="wm-year">
-        <div className="wm-year-q">
-          {[1, 2, 3, 4].map(q => <QuarterBand key={`${year}-${q}`} wm={wm} year={year} q={q} currentQ={currentQ} openDay={openDay} />)}
-        </div>
-
-        <div className="wm-year-top">
-          <Card t={t} title="MISSION">
-            <NoteArea
-              t={t}
-              rows={Math.max(3, Math.ceil((config.mission?.length || 0) / 28) + 1)}
-              value={config.mission}
-              onChange={v => wm.setConfig({ mission: v })}
-              placeholder="Why this year matters. Read it every morning."
-              style={{ fontSize: 14, fontWeight: 700, lineHeight: 1.45 }}
-            />
-          </Card>
-          <Card t={t} title="KEY">
-            <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
-              {wm.areas.map(a => (
-                <div key={a.id} style={{ display: "flex", gap: 9, alignItems: "flex-start" }}>
-                  <span style={{ width: 10, height: 10, borderRadius: 3, background: a.color, marginTop: 3, flexShrink: 0 }} />
-                  <span style={{ fontSize: 12.5, lineHeight: 1.4, minWidth: 0 }}>
-                    <b style={{ color: t.text }}>{a.label}</b>
-                    {a.goal && <span style={{ color: t.sub }}> · {a.goal}</span>}
-                  </span>
-                </div>
-              ))}
+        {dayData.some(day => day.tasks.some(t => t.routineId && isLive(t))) && (
+          <div style={{ display: "grid", gridTemplateColumns: cols, borderBottom: `1px solid ${C.line}`, background: C.wash2 }}>
+            <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 4, borderRight: `1px solid ${C.line}` }}>
+              <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: ".06em", color: C.ink2 }}>ROUTINE</span>
+              <span style={{ fontSize: 12, lineHeight: 1.4, color: C.ink2 }}>From Setup. Change it there and every day ahead updates.</span>
             </div>
-          </Card>
-          <Card t={t} title="DAYS" right={<span style={{ fontSize: 11, color: t.sub }}>won streak {run} · best {best}</span>}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-              {ratings.map(r => (
-                <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 12.5 }}>
-                  <span style={{ width: 10, height: 10, borderRadius: 3, background: r.color, flexShrink: 0 }} />
-                  <span style={{ flex: 1, color: t.sub }}>{r.label}</span>
-                  <b style={{ color: t.text, fontVariantNumeric: "tabular-nums" }}>{counts[r.id]}</b>
-                </div>
-              ))}
-              <div style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 12.5 }}>
-                <span style={{ width: 10, height: 10, borderRadius: 3, background: t.empty, flexShrink: 0 }} />
-                <span style={{ flex: 1, color: t.sub }}>Not rated</span>
-                <b style={{ color: t.text, fontVariantNumeric: "tabular-nums" }}>{unrated}</b>
-              </div>
-            </div>
-          </Card>
-        </div>
-
-        <div className="wm-year-rules">
-          <Card t={t} title="RULES">
-            {config.rules.length === 0 && <div style={{ fontSize: 13, color: t.dim }}>Non-negotiables. They show at the top of each day.</div>}
-            {config.rules.map((r, i) => (
-              <div key={i} style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: `1px solid ${t.rowSep}` }}>
-                <span style={{ fontSize: 12, color: t.sub, width: 16, fontVariantNumeric: "tabular-nums" }}>{i + 1}</span>
-                <InlineText t={t} value={r} onSave={v => wm.setConfig({ rules: config.rules.map((x, j) => (j === i ? v : x)) })} style={{ flex: 1, fontSize: 13, color: t.text }} />
-                <button aria-label="Delete rule" onClick={() => wm.setConfig({ rules: config.rules.filter((_, j) => j !== i) })} style={iconBtn(t)}>×</button>
+            {days.map((d, i) => (
+              <div key={d} style={{ padding: 8, display: "flex", flexDirection: "column", gap: 4, minWidth: 0, borderRight: `1px solid ${C.line}` }}>
+                {dayData[i].tasks.filter(t => t.routineId && isLive(t)).map(t => (
+                  <label key={t.id} style={{ display: "grid", gridTemplateColumns: "16px 1fr", gap: 6, alignItems: "start", fontSize: 11, lineHeight: 1.3, fontWeight: 600, color: t.done ? C.muted : C.ink2, textDecoration: t.done ? "line-through" : "none", cursor: "pointer" }}>
+                    <input type="checkbox" checked={!!t.done} onChange={() => wm.patchTask(d, t.id, { done: !t.done })} style={{ width: 14, height: 14, margin: "1px 0 0" }} />
+                    <span style={{ overflowWrap: "anywhere" }}>{t.text}</span>
+                  </label>
+                ))}
               </div>
             ))}
-            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-              <input value={newRule} onChange={e => setNewRule(e.target.value)} onKeyDown={e => { if (e.key === "Enter") addRule(); }} placeholder="Add a rule…" aria-label="New rule" style={inputStyle(t, { flex: 1 })} />
-              <button onClick={addRule} style={btnStyle(t, "solid")}>Add</button>
-            </div>
-          </Card>
+          </div>
+        )}
+        <div style={{ padding: "10px 12px" }}>
+          {addingLane ? (
+            <form onSubmit={(e) => { e.preventDefault(); const v = draft.trim(); if (v) setThisWeek(w => ({ ...w, lanes: [...(w.lanes || baseLanes), { id: uid(), name: v, target: "", weekOnly: true }] })); setAddingLane(false); setDraft(""); }}
+              style={{ display: "flex", gap: 6, maxWidth: 440 }}>
+              <input aria-label="New lane name" autoFocus placeholder="Lane name, e.g. Content" value={draft} onChange={(e) => setDraft(e.target.value)} style={{ ...mini, flex: 1, minHeight: 38 }} />
+              <button type="submit" style={btn("ink", { minHeight: 38, fontSize: 13 })}>Add lane</button>
+              <button type="button" onClick={() => setAddingLane(false)} style={btn("ghost", { minHeight: 38, fontSize: 13 })}>Cancel</button>
+            </form>
+          ) : (
+            <button type="button" onClick={() => { setAddingLane(true); setDraft(""); setMoving(null); }}
+              style={{ minHeight: 34, padding: "0 12px", borderRadius: 999, border: `1px dashed ${C.faint}`, background: "transparent", fontSize: 13, fontWeight: 600, color: C.ink2, cursor: "pointer" }}>
+              + Add a lane for this week
+            </button>
+          )}
         </div>
       </div>
+    </div>
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(420px, 100%), 1fr))", gap: 32 }}>
+      <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <h2 style={{ ...h2, fontSize: 20 }}>How the week looks right now</h2>
+        <span style={{ fontSize: 12, color: C.ink2 }}>Hints, not rules. They update as you move things.</span>
+        {hints.map(h => (
+          <span key={h.t} style={{ display: "flex", gap: 8, fontSize: 14, fontWeight: 600, color: h.bad ? C.danger : C.ink }}>
+            <span aria-hidden="true">{h.bad ? "!" : "✓"}</span>{h.t}
+          </span>
+        ))}
+      </section>
+      <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <label htmlFor="wm-thoughts" style={{ ...h2, fontSize: 20 }}>Thoughts</label>
+        <textarea id="wm-thoughts" value={week.thoughts || ""} onChange={(e) => setThisWeek(w => ({ ...w, thoughts: e.target.value }))}
+          placeholder="What changed this week, and was it in your control?" style={field({ minHeight: 92, padding: "10px 12px", lineHeight: 1.5, resize: "vertical" })} />
+      </section>
+    </div>
+  </>);
+}
+
+// ─── Big Picture CSV import ───────────────────────────────────────────────────
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cell = "", quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else quoted = false; }
+      else cell += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ",") { row.push(cell); cell = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell); rows.push(row); row = []; cell = "";
+    } else cell += ch;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+// Row 1 holds month names, row 2 up to five lane names under each month, then
+// "Week N" rows with one task per lane cell. "Thoughts: …" cells become the
+// week's thoughts. Items land under "Not on a day yet" in their week.
+function importBigPicture(wm, text, year) {
+  const rows = parseCsv(text);
+  if (rows.length < 3) throw new Error("This file doesn't look like the Big Picture sheet.");
+  const monthCols = {};
+  rows[0].forEach((cell, col) => {
+    const m = MONTHS.findIndex(name => name.toUpperCase() === cell.trim().toUpperCase());
+    if (m >= 0 && monthCols[m] == null) monthCols[m] = col;
+  });
+  if (!Object.keys(monthCols).length) throw new Error("No month names found in the first row.");
+
+  const lanesByMonth = { ...(wm.config.lanesByMonth || {}) };
+  const laneCols = {};
+  let lanesSet = 0;
+  Object.entries(monthCols).forEach(([m, col]) => {
+    const ym = `${year}-${pad(Number(m) + 1)}`;
+    const existing = lanesByMonth[ym] || [];
+    const used = new Set();
+    const lanes = [0, 1, 2, 3, 4].map(k => {
+      const name = (rows[1][col + k] || "").trim();
+      if (!name) return null;
+      let id = slug(name);
+      const match = existing.find(l => l.id === id || slug(l.name) === id);
+      if (match) return match;
+      while (used.has(id)) id += "-2";
+      used.add(id);
+      return { id, name: name.replace(/\s+/g, " ") };
+    });
+    laneCols[m] = lanes;
+    if (!existing.length && lanes.some(Boolean)) { lanesByMonth[ym] = lanes.filter(Boolean); lanesSet++; }
+  });
+
+  const weeks = { ...wm.store.get(K_WEEKS, {}) };
+  const weekOf = (mon) => (weeks[mon] = { ...EMPTY_WEEK, ...(weeks[mon] || {}) });
+  let added = 0, skipped = 0, weekNo = null;
+  const seen = {};
+  for (let r = 2; r < rows.length; r++) {
+    const row = rows[r];
+    if (row.some(c => /^\s*teammate/i.test(c || ""))) break;
+    const wk = /^\s*week\s*(\d+)/i.exec(row[0] || "");
+    if (wk) weekNo = Number(wk[1]);
+    if (!weekNo) continue;
+    Object.entries(monthCols).forEach(([m, col]) => {
+      const ym = `${year}-${pad(Number(m) + 1)}`;
+      const mon = addDays(mondayOf(`${ym}-01`), 7 * (weekNo - 1));
+      for (let k = 0; k < 5; k++) {
+        const cell = (row[col + k] || "").trim();
+        const lane = laneCols[m][k];
+        if (!cell) continue;
+        const w = weekOf(mon);
+        if (/^thoughts:/i.test(cell)) {
+          const thought = cell.replace(/^thoughts:\s*/i, "");
+          if ((w.thoughts || "").includes(thought)) skipped++;
+          else { w.thoughts = w.thoughts ? `${w.thoughts}\n${thought}` : thought; added++; }
+          continue;
+        }
+        if (!lane) continue;
+        const base = `csv:${ym}:w${weekNo}:${lane.id}:${cell}`;
+        seen[base] = (seen[base] || 0) + 1;
+        const importKey = seen[base] > 1 ? `${base}#${seen[base]}` : base;
+        const already = Array.from({ length: 7 }, (_, i) => wm.getDay(addDays(mon, i))).some(day => day.tasks.some(t => t.importKey === importKey))
+          || (w.unscheduled || []).some(u => u.importKey === importKey);
+        if (already) { skipped++; continue; }
+        if (!w.lanes) w.lanes = (lanesByMonth[ym] || []).map(l => ({ id: l.id, name: l.name, target: "" }));
+        if (!w.lanes.some(l => l.id === lane.id)) w.lanes = [...w.lanes, { id: lane.id, name: lane.name, target: "" }];
+        w.unscheduled = [...(w.unscheduled || []), { id: uid(), text: cell, lane: lane.id, done: false, area: "business", importKey }];
+        added++;
+      }
+    });
+  }
+  wm.setConfig({ lanesByMonth });
+  wm.store.set(K_WEEKS, weeks);
+  return { added, skipped, lanesSet };
+}
+
+// ─── Setup ────────────────────────────────────────────────────────────────────
+function LanesEditor({ wm }) {
+  const year = Number(wm.today.slice(0, 4));
+  const [ym, setYm] = useState(monthOf(wm.today));
+  const lanes = wm.monthLanes(ym);
+  const save = (next) => wm.setConfig({ lanesByMonth: { ...(wm.config.lanesByMonth || {}), [ym]: next } });
+  const options = [];
+  for (let y = year - 1; y <= year + 1; y++) for (let m = 1; m <= 12; m++) options.push(`${y}-${pad(m)}`);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, color: C.ink2 }}>
+        Month
+        <select value={ym} onChange={(e) => setYm(e.target.value)} style={field({ minHeight: 40, padding: "0 8px", fontSize: 14 })}>
+          {options.map(o => <option key={o} value={o}>{MONTHS[Number(o.slice(5)) - 1]} {o.slice(0, 4)}</option>)}
+        </select>
+      </label>
+      {lanes.length === 0 && <span style={{ fontSize: 14, color: C.muted }}>No lanes for this month yet.</span>}
+      {lanes.map((l, i) => (
+        <div key={l.id} style={{ display: "grid", gridTemplateColumns: "24px minmax(0, 1fr) 40px", gap: 8, alignItems: "center" }}>
+          <span style={{ fontFamily: DISPLAY, fontWeight: 700, color: C.greenText }}>{i + 1}</span>
+          <input aria-label={`Lane ${i + 1} name`} value={l.name} onChange={(e) => save(lanes.map(x => (x.id === l.id ? { ...x, name: e.target.value } : x)))} style={field({ minHeight: 40, fontWeight: 600 })} />
+          <IconBtn size={40} label={`Remove lane ${l.name}`} onClick={() => save(lanes.filter(x => x.id !== l.id))} />
+        </div>
+      ))}
+      {lanes.length < 5
+        ? <AddForm compact placeholder="Add a lane, e.g. Sales" label="New lane" onAdd={(name) => { let id = slug(name); while (lanes.some(l => l.id === id)) id += "-2"; save([...lanes, { id, name }]); }} />
+        : <span style={{ fontSize: 13, color: C.muted }}>Five lanes is the limit for a month. Add extra ones per week in Big picture.</span>}
     </div>
   );
 }
 
-// ─── Setup view ───────────────────────────────────────────────────────────────
-function SetupView({ wm }) {
-  const { t, config, areas, store } = wm;
-  const today   = wm.today;
-  const routine = config.routine.filter(r => !r.end || r.end > today);
+function SetupView({ wm, focus }) {
+  const { config, today, areas } = wm;
   const fileRef = useRef(null);
-  const [importMsg, setImportMsg] = useState(null);
+  const csvRef = useRef(null);
+  const [note, setNote] = useState(null);
+  const [active, setActive] = useState(focus || "routine");
+  useEffect(() => { if (focus) document.getElementById(`wm-s-${focus}`)?.scrollIntoView({ block: "start" }); }, [focus]);
+  const jump = (k) => (e) => { e.preventDefault(); setActive(k); document.getElementById(`wm-s-${k}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); };
 
-  const setRoutine = (list) => wm.setConfig({ routine: list });
+  const activeRoutine = config.routine.filter(r => !r.end || r.end > today);
+  const setRoutine = (next) => wm.setConfig({ routine: next });
   const patchRoutine = (id, patch) => setRoutine(config.routine.map(r => (r.id === id ? { ...r, ...patch } : r)));
-  // Items already used on past days are ended (kept in history), brand-new ones are removed
-  const removeRoutine = (r) => setRoutine(r.start && r.start < today ? config.routine.map(x => (x.id === r.id ? { ...x, end: today } : x)) : config.routine.filter(x => x.id !== r.id));
-  const patchMetric = (id, patch) => wm.setConfig({ metrics: config.metrics.map(m => (m.id === id ? { ...m, ...patch } : m)) });
+  // Items already in use are ended today so past days keep their record
+  const removeRoutine = (item) => setRoutine(item.start && item.start < today
+    ? config.routine.map(r => (r.id === item.id ? { ...r, end: today } : r))
+    : config.routine.filter(r => r.id !== item.id));
+  const groups = [];
+  areas.forEach(a => { const items = activeRoutine.filter(r => sameArea(r.area, a.id)); if (items.length) groups.push({ a, items }); });
+  const other = activeRoutine.filter(r => !areas.some(a => sameArea(a.id, r.area)));
+  if (other.length) groups.push({ a: { id: "other", tag: "OTHER", name: "Other" }, items: other });
 
-  const exportData = () => {
+  const patchMetric = (id, patch) => wm.setConfig({ metrics: config.metrics.map(m => (m.id === id ? { ...m, ...patch } : m)) });
+  const patchArea = (id, patch) => wm.setConfig({ areas: areas.map(a => (a.id === id ? { ...a, ...patch } : a)) });
+
+  const exportBackup = () => {
     const data = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(P)) data[k] = ls.get(k);
-    }
+    try {
+      for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith(P)) data[k] = ls.get(k); }
+    } catch { /* storage blocked */ }
     const blob = new Blob([JSON.stringify({ app: "war-map", version: 1, exportedAt: new Date().toISOString(), data }, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `war-map-${today}.json`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    setNote({ ok: true, text: "Backup exported." });
   };
-
-  const importData = async (file) => {
+  // Days and settings merge into what's here (routine items match by id);
+  // goals, weeks and months are replaced by the file's copy.
+  const importBackup = async (file) => {
     try {
       const parsed = JSON.parse(await file.text());
       const data = parsed?.data;
       const keys = data && typeof data === "object" ? Object.keys(data).filter(k => k.startsWith(P)) : [];
       if (!keys.length) throw new Error("No War Map data in this file.");
-      if (!window.confirm(`Import ${keys.length} War Map records? Goals, weeks and months are replaced; days and settings are merged (the file wins where both have the same date, setting or routine item).`)) return;
       keys.forEach(k => {
         let value = data[k];
-        if (k.startsWith(P + "days-")) value = { ...store.get(k, {}), ...data[k] };
-        // A file can carry only some settings (e.g. just a routine): keep the rest, and merge routine items by id
-        if (k === K_CONFIG) {
-          const current = store.get(K_CONFIG, {});
-          value = { ...current, ...data[k] };
-          if (Array.isArray(data[k].routine)) {
-            const incoming = new Map(data[k].routine.map(r => [r.id, r]));
-            const kept = (current.routine || []).map(r => incoming.get(r.id) || r);
-            const added = data[k].routine.filter(r => !(current.routine || []).some(c => c.id === r.id));
+        if (k.startsWith(P + "days-")) value = { ...wm.store.get(k, {}), ...value };
+        else if (k === K_CONFIG && value && typeof value === "object") {
+          const current = wm.store.get(K_CONFIG, {});
+          const incoming = value;
+          value = { ...current, ...incoming };
+          if (Array.isArray(incoming.routine)) {
+            const byId = new Map(incoming.routine.map(r => [r.id, r]));
+            const kept = (current.routine || []).map(r => byId.get(r.id) || r);
+            const added = incoming.routine.filter(r => !(current.routine || []).some(c => c.id === r.id));
             value.routine = [...kept, ...added];
           }
         }
-        store.set(k, value);
+        wm.store.set(k, value);
       });
-      setImportMsg({ ok: true, text: `Imported ${keys.length} records.` });
+      setNote({ ok: true, text: `Imported ${keys.length} records. Days and settings were merged; goals, weeks and months were replaced.` });
     } catch (e) {
-      setImportMsg({ ok: false, text: e.message });
+      setNote({ ok: false, text: e.message });
+    }
+  };
+  const importCsv = async (file) => {
+    try {
+      const year = /(20\d\d)/.exec(file.name)?.[1];
+      const r = importBigPicture(wm, await file.text(), Number(year || today.slice(0, 4)));
+      setNote({ ok: true, text: `Big Picture imported: ${r.added} new ${r.added === 1 ? "item" : "items"}, ${r.skipped} already there. Lanes set for ${r.lanesSet} ${r.lanesSet === 1 ? "month" : "months"}. Items wait under "Not on a day yet" in each week.` });
+    } catch (e) {
+      setNote({ ok: false, text: e.message });
     }
   };
 
+  const sections = [["routine", "Routine"], ["scoreboard", "Scoreboard"], ["ratings", "Day ratings"], ["areas", "Areas"], ["lanes", "Lanes"], ["rules", "Rules"], ["data", "Data"]];
+  const card = (k, extra) => ({ id: `wm-s-${k}`, style: { border: `1px solid ${C.line}`, borderRadius: 16, padding: "clamp(18px, 3vw, 26px)", display: "flex", flexDirection: "column", gap: 14, scrollMarginTop: 16, minWidth: 0, ...extra } });
+  const intro = { margin: 0, fontSize: 14, lineHeight: 1.5, color: C.ink2 };
+  const th = { padding: 8, fontSize: 12, fontWeight: 700, textAlign: "left", color: C.muted };
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <Card t={t} title="DAILY ROUTINE" right={<span style={{ fontSize: 11, color: t.sub }}>auto-added to every matching day</span>}>
-        {routine.length === 0 && <div style={{ fontSize: 13, color: t.dim, marginBottom: 6 }}>Things you'd otherwise retype every day: prayer, reading, training split, calorie tracking…</div>}
-        {routine.map(r => (
-          <div key={r.id} className="wm-setup-row" style={{ borderBottom: `1px solid ${t.rowSep}` }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flex: 1, minWidth: 200 }}>
-              <AreaPicker value={r.area} areas={areas} onChange={a => patchRoutine(r.id, { area: a })} />
-              <input value={r.label} onChange={e => patchRoutine(r.id, { label: e.target.value })} aria-label="Routine item" style={inputStyle(t, { flex: 1 })} />
-            </div>
-            <div style={{ display: "flex", gap: 3, alignItems: "center" }}>
-              {WEEKDAYS.map((d, i) => {
-                const on = !!r.days?.[i];
-                return (
-                  <button
-                    key={d}
-                    onClick={() => patchRoutine(r.id, { days: WEEKDAYS.map((_, j) => (j === i ? !on : !!r.days?.[j])) })}
-                    aria-pressed={on}
-                    aria-label={d}
-                    style={{ width: 30, height: 30, borderRadius: 7, fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", background: on ? t.text : "transparent", color: on ? t.bg : t.sub, border: `1px solid ${on ? t.text : t.inputBorder}` }}
-                  >{d[0]}</button>
-                );
-              })}
-              <button aria-label="Remove routine item" onClick={() => removeRoutine(r)} style={iconBtn(t, { marginLeft: 4 })}>×</button>
-            </div>
-          </div>
-        ))}
-        <AddRow
-          t={t}
-          placeholder="Add a routine item…"
-          areas={areas}
-          defaultArea={LIFE_AREA.id}
-          onAdd={(label, area) => setRoutine([...config.routine, { id: uid(), label, area, days: WEEKDAYS.map(() => true), start: today }])}
-        />
-      </Card>
-
-      <Card t={t} title="SCOREBOARD NUMBERS">
-        <div style={{ fontSize: 12, color: t.sub, marginBottom: 8, lineHeight: 1.5 }}>
-          Logged daily. “Sum” adds up across the week (hours, DMs); “Latest” keeps the last value (weight). Goals can update themselves from these.
+    <main className="wm-wrap" style={{ paddingBlock: "32px 64px", display: "flex", flexWrap: "wrap", gap: 28, alignItems: "flex-start" }}>
+      <nav aria-label="Setup sections" style={{ flex: "1 1 200px", display: "flex", flexDirection: "column", gap: 14 }}>
+        <h1 style={{ margin: 0, fontFamily: DISPLAY, fontSize: 44, lineHeight: 1, fontWeight: 700, letterSpacing: "-.03em" }}>Setup</h1>
+        <div style={{ display: "flex", flexWrap: "wrap", flexDirection: "column", gap: 2 }}>
+          {sections.map(([k, name]) => (
+            <a key={k} href={`#wm-s-${k}`} onClick={jump(k)} aria-current={active === k ? "true" : undefined}
+              style={{ display: "flex", alignItems: "center", minHeight: 40, padding: "0 14px", borderRadius: 999, fontSize: 14, fontWeight: 600, textDecoration: "none", color: active === k ? C.white : C.ink, background: active === k ? C.ink : "transparent" }}>{name}</a>
+          ))}
         </div>
-        {config.metrics.map(m => (
-          <div key={m.id} className="wm-setup-row" style={{ borderBottom: `1px solid ${t.rowSep}` }}>
-            <input value={m.label} onChange={e => patchMetric(m.id, { label: e.target.value })} aria-label="Metric name" style={inputStyle(t, { flex: 1, minWidth: 140 })} />
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <input value={m.unit} onChange={e => patchMetric(m.id, { unit: e.target.value })} placeholder="unit" aria-label="Unit" style={inputStyle(t, { width: 60 })} />
-              <select value={m.agg} onChange={e => patchMetric(m.id, { agg: e.target.value })} aria-label="Aggregation" style={inputStyle(t, { width: "auto" })}>
-                <option value="sum">Sum / week</option>
-                <option value="last">Latest</option>
-              </select>
-              <NumberField t={t} width={76} value={m.target} placeholder="target" onSave={v => patchMetric(m.id, { target: v })} />
-              <select value={m.dir} onChange={e => patchMetric(m.id, { dir: e.target.value })} aria-label="Direction" style={inputStyle(t, { width: "auto" })}>
-                <option value="up">Higher is better</option>
-                <option value="down">Lower is better</option>
-              </select>
-              <button aria-label="Remove metric" onClick={() => wm.setConfig({ metrics: config.metrics.filter(x => x.id !== m.id) })} style={iconBtn(t)}>×</button>
+      </nav>
+      <div style={{ flex: "999 1 640px", minWidth: 0, display: "flex", flexDirection: "column", gap: 18 }}>
+        <section {...card("routine", { gap: 16 })}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
+            <h2 style={h2}>Daily routine</h2>
+            <span style={{ fontSize: 13, color: C.ink2 }}>Added as tasks to today and every matching day ahead. They count toward the win.</span>
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <div style={{ minWidth: 640, display: "flex", flexDirection: "column" }}>
+              <div aria-hidden="true" style={{ display: "grid", gridTemplateColumns: "minmax(200px, 1fr) repeat(7, 40px) 40px", gap: 6, paddingBottom: 8, fontSize: 12, fontWeight: 700, color: C.muted }}>
+                <span>Item</span>{["M", "T", "W", "T", "F", "S", "S"].map((d, i) => <span key={i} style={{ textAlign: "center" }}>{d}</span>)}<span />
+              </div>
+              {groups.length === 0 && <span style={{ fontSize: 14, color: C.muted, padding: "12px 0", borderTop: `1px solid ${C.line}` }}>Nothing yet. Add the things you'd otherwise retype every day.</span>}
+              {groups.map(({ a, items }) => (
+                <div key={a.id} style={{ display: "flex", flexDirection: "column" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "12px 0 6px", borderTop: `1px solid ${C.line}` }}>
+                    <Tag>{a.tag}</Tag><span style={{ fontSize: 14, fontWeight: 700 }}>{a.name}</span>
+                    <span style={{ fontSize: 12, color: C.muted }}>{items.length} {items.length === 1 ? "item" : "items"}</span>
+                  </div>
+                  {items.map(item => (
+                    <div key={item.id} style={{ display: "grid", gridTemplateColumns: "minmax(200px, 1fr) repeat(7, 40px) 40px", gap: 6, alignItems: "center", padding: "3px 0" }}>
+                      <input aria-label="Routine item" value={item.label} onChange={(e) => patchRoutine(item.id, { label: e.target.value })} style={field({ minHeight: 40, fontWeight: 600 })} />
+                      {WEEKDAYS.map((w, i) => {
+                        const on = !!item.days?.[i];
+                        return (
+                          <button key={w} type="button" aria-label={`${item.label} on ${w}`} aria-pressed={on}
+                            onClick={() => patchRoutine(item.id, { days: WEEKDAYS.map((_, j) => (j === i ? !on : !!item.days?.[j])) })}
+                            style={{ width: 40, height: 40, borderRadius: 10, cursor: "pointer", border: on ? 0 : `1px solid ${C.line2}`, background: on ? C.ink : C.white, color: C.white, fontSize: 14, fontWeight: 700, padding: 0 }}>
+                            {on ? "✓" : ""}
+                          </button>
+                        );
+                      })}
+                      <IconBtn size={40} label={`Remove ${item.label}`} onClick={() => removeRoutine(item)} />
+                    </div>
+                  ))}
+                </div>
+              ))}
             </div>
           </div>
-        ))}
-        <AddRow t={t} placeholder="Add a number to track…" onAdd={label => wm.setConfig({ metrics: [...config.metrics, { id: uid(), label, unit: "", agg: "sum", target: null, dir: "up" }] })} />
-      </Card>
-
-      <Card t={t} title="DAY RATINGS">
-        <div style={{ fontSize: 12, color: t.sub, marginBottom: 8 }}>Write down what each colour means, so the rating is a standard and not a mood.</div>
-        {RATINGS.map(r => (
-          <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "5px 0" }}>
-            <span style={{ width: 14, height: 14, borderRadius: 4, background: r.color, flexShrink: 0 }} />
-            <input
-              value={config.ratingLabels?.[r.id] ?? r.label}
-              onChange={e => wm.setConfig({ ratingLabels: { ...config.ratingLabels, [r.id]: e.target.value } })}
-              aria-label={`Label for ${r.id}`}
-              style={inputStyle(t, { flex: 1 })}
-            />
+          <div style={{ borderTop: `1px solid ${C.line}`, paddingTop: 16 }}>
+            <AddForm placeholder="Add a routine item" label="New routine item" areas={areas} defaultArea="life"
+              onAdd={(label, area) => setRoutine([...config.routine, { id: uid(), label, area, days: WEEKDAYS.map(() => true), start: today }])} />
           </div>
-        ))}
-      </Card>
+        </section>
 
-      <Card t={t} title="DATA">
-        <div style={{ fontSize: 12, color: t.sub, marginBottom: 10, lineHeight: 1.5 }}>
-          Syncs to your account automatically. Export is a full backup; import restores one, or loads a prepared War Map file.
+        <section {...card("scoreboard")}>
+          <h2 style={h2}>Scoreboard numbers</h2>
+          <p style={intro}>Logged daily. Sum adds up across the week (hours, DMs). Latest keeps the last value (weight). Goals can update themselves from these.</p>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", minWidth: 640, borderCollapse: "collapse", fontSize: 14 }}>
+              <thead><tr>
+                <th style={{ ...th, paddingLeft: 0 }}>Name</th><th style={th}>Unit</th><th style={th}>Counts as</th><th style={th}>Weekly target</th><th style={th}>Better when</th>
+                <th style={{ width: 40 }}><span className="wm-sr">Remove</span></th>
+              </tr></thead>
+              <tbody>
+                {config.metrics.map(m => (
+                  <tr key={m.id} style={{ borderTop: `1px solid ${C.line}` }}>
+                    <td style={{ padding: "8px 8px 8px 0" }}><input aria-label="Name" value={m.label} onChange={(e) => patchMetric(m.id, { label: e.target.value })} style={field({ width: "100%", minHeight: 40, fontWeight: 600 })} /></td>
+                    <td style={{ padding: 8 }}><input aria-label={`Unit for ${m.label}`} value={m.unit} placeholder="unit" onChange={(e) => patchMetric(m.id, { unit: e.target.value })} style={field({ width: 72, minHeight: 40 })} /></td>
+                    <td style={{ padding: 8 }}>
+                      <select aria-label={`Counts as for ${m.label}`} value={m.agg} onChange={(e) => patchMetric(m.id, { agg: e.target.value })} style={field({ minHeight: 40, padding: "0 8px", fontSize: 14 })}>
+                        <option value="sum">Sum per week</option><option value="last">Latest value</option>
+                      </select>
+                    </td>
+                    <td style={{ padding: 8 }}><NumField label={`Weekly target for ${m.label}`} value={m.target} placeholder="none" onSave={(v) => patchMetric(m.id, { target: v })} style={field({ width: 90, minHeight: 40, textAlign: "right" })} /></td>
+                    <td style={{ padding: 8 }}>
+                      <select aria-label={`Better when for ${m.label}`} value={m.dir} onChange={(e) => patchMetric(m.id, { dir: e.target.value })} style={field({ minHeight: 40, padding: "0 8px", fontSize: 14 })}>
+                        <option value="up">Higher</option><option value="down">Lower</option>
+                      </select>
+                    </td>
+                    <td><IconBtn size={40} label={`Remove ${m.label}`} onClick={() => wm.setConfig({ metrics: config.metrics.filter(x => x.id !== m.id) })} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <AddForm placeholder="Add a number to track" label="New number" onAdd={(label) => wm.setConfig({ metrics: [...config.metrics, { id: uid(), label, unit: "", agg: "sum", target: null, dir: "up" }] })} />
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, borderTop: `1px solid ${C.line}`, paddingTop: 16 }}>
+            <span style={{ fontSize: 15, fontWeight: 700 }}>Business hours per weekday</span>
+            <p style={intro}>What a day that isn't won costs you. Shown as "−4h" on the calendar, and counted as banked on the Month page when the day is won.</p>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(40px, 64px))", gap: 6 }}>
+              {WEEKDAYS.map((w, i) => (
+                <label key={w} style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: C.muted, textAlign: "center" }}>
+                  {w.slice(0, 3)}<span className="wm-sr"> business hours</span>
+                  <NumField value={config.deepWorkHours[i]} onSave={(v) => wm.setConfig({ deepWorkHours: config.deepWorkHours.map((h, j) => (j === i ? v ?? 0 : h)) })}
+                    style={field({ minHeight: 40, padding: "0 4px", textAlign: "center", width: "100%" })} />
+                </label>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        <section {...card("ratings")}>
+          <h2 style={h2}>Day ratings</h2>
+          <p style={intro}>Write down what earns each rating, so it's a standard and not a mood.</p>
+          {RATINGS.map(r => (
+            <div key={r.id} style={{ display: "grid", gridTemplateColumns: "14px minmax(120px, 200px) minmax(0, 1fr)", gap: 14, alignItems: "center", padding: "8px 0", borderTop: `1px solid ${C.line}` }}>
+              <Swatch bg={r.bg} size={14} />
+              <label htmlFor={`wm-r-${r.id}`} style={{ fontSize: 14, fontWeight: 700 }}>{r.name}</label>
+              <input id={`wm-r-${r.id}`} value={config.ratingLabels?.[r.id] || ""} placeholder="What has to be true to earn this?"
+                onChange={(e) => wm.setConfig({ ratingLabels: { ...(config.ratingLabels || {}), [r.id]: e.target.value } })} style={field({ minHeight: 40 })} />
+            </div>
+          ))}
+        </section>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(340px, 100%), 1fr))", gap: 18, alignItems: "start" }}>
+          <section {...card("areas", { gap: 12 })}>
+            <h2 style={h2}>Areas</h2>
+            <p style={intro}>Tagged with text, not colour, so they never clash with day ratings. The target is the year goal, and the default for side missions.</p>
+            {areas.map(a => (
+              <div key={a.id} style={{ display: "grid", gridTemplateColumns: "68px minmax(0, 1fr)", gap: "6px 8px", paddingTop: 10, borderTop: `1px solid ${C.line}` }}>
+                <input aria-label={`${a.name} tag`} value={a.tag} onChange={(e) => patchArea(a.id, { tag: e.target.value.toUpperCase().slice(0, 5) })} style={field({ minHeight: 40, padding: "0 8px", fontSize: 13, fontWeight: 700, width: 68 })} />
+                <input aria-label={`${a.name} name`} value={a.name} onChange={(e) => patchArea(a.id, { name: e.target.value })} style={field({ minHeight: 40, fontWeight: 600 })} />
+                <span />
+                <input aria-label={`${a.name} year target`} value={a.target || ""} placeholder="Year target" onChange={(e) => patchArea(a.id, { target: e.target.value })} style={field({ minHeight: 40 })} />
+              </div>
+            ))}
+          </section>
+          <section {...card("lanes", { gap: 12 })}>
+            <h2 style={h2}>Lanes</h2>
+            <p style={intro}>Up to five default lanes per month for Big picture. Each new week starts with them and empty targets.</p>
+            <LanesEditor wm={wm} />
+          </section>
+          <section {...card("rules", { gap: 10 })}>
+            <h2 style={h2}>Rules</h2>
+            <ol style={{ listStyle: "none", margin: 0, padding: 0 }}>
+              {config.rules.map((r, i) => (
+                <li key={i} style={{ display: "grid", gridTemplateColumns: "28px 1fr 40px", gap: 8, alignItems: "center", minHeight: 44, borderTop: `1px solid ${C.line}`, fontSize: 15, fontWeight: 600 }}>
+                  <span style={{ fontFamily: DISPLAY, color: C.greenText }}>{i + 1}</span>
+                  <span style={{ overflowWrap: "anywhere" }}>{r}</span>
+                  <IconBtn size={40} label={`Remove rule ${i + 1}`} onClick={() => wm.setConfig({ rules: config.rules.filter((_, j) => j !== i) })} />
+                </li>
+              ))}
+            </ol>
+            <AddForm compact placeholder="Add a rule" label="New rule" onAdd={(r) => wm.setConfig({ rules: [...config.rules, r] })} />
+          </section>
         </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <button onClick={exportData} style={btnStyle(t)}>Export backup</button>
-          <button onClick={() => fileRef.current?.click()} style={btnStyle(t)}>Import file…</button>
-          <input ref={fileRef} type="file" accept="application/json,.json" style={{ display: "none" }} onChange={e => { const f = e.target.files?.[0]; if (f) importData(f); e.target.value = ""; }} />
-          {importMsg && <span style={{ fontSize: 12, color: importMsg.ok ? "#22c55e" : "#ef4444" }}>{importMsg.text}</span>}
-        </div>
-      </Card>
-    </div>
+
+        <section {...card("data", { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 16 })}>
+          <div style={{ flex: "1 1 320px", display: "flex", flexDirection: "column", gap: 6 }}>
+            <h2 style={h2}>Data</h2>
+            <p style={intro}>{wm.signedIn
+              ? "Every change saves to your Year Zero account and shows up on your other devices. This browser keeps a copy too. Export makes an extra backup file."
+              : "You're not signed in, so changes stay in this browser. Export makes a backup file."}</p>
+            {note && <span role="status" style={{ fontSize: 14, fontWeight: 600, color: note.ok ? C.greenText : C.danger }}>{note.text}</span>}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="button" onClick={exportBackup} style={btn("ink", { minHeight: 44 })}>Export backup</button>
+            <button type="button" onClick={() => fileRef.current?.click()} style={btn("outline", { minHeight: 44 })}>Import file</button>
+            <input ref={fileRef} type="file" accept="application/json,.json" aria-label="Backup file" style={{ display: "none" }}
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) importBackup(f); e.target.value = ""; }} />
+            <button type="button" onClick={() => csvRef.current?.click()} style={btn("outline", { minHeight: 44 })}>Import Big Picture CSV</button>
+            <input ref={csvRef} type="file" accept=".csv,text/csv" aria-label="Big Picture CSV file" style={{ display: "none" }}
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) importCsv(f); e.target.value = ""; }} />
+          </div>
+        </section>
+      </div>
+    </main>
   );
 }
 
-// ─── Main component ───────────────────────────────────────────────────────────
-export default function WarMap({ session, darkMode = true }) {
+// ─── Root ─────────────────────────────────────────────────────────────────────
+export default function WarMap({ session }) {
   const store = useStore(session);
-  const [view, setViewState] = useState(() => { try { return localStorage.getItem(VIEW_KEY) || "month"; } catch { return "month"; } });
-  const [date, setDate] = useState(todayKey);
+  const synced = useInitialSync();
+  const [view, setViewState] = useState(() => {
+    const v = readLocal(VIEW_KEY);
+    return v === "year" || v === "month" || v === "setup" ? v : "year";
+  });
+  const [, tick] = useState(0);
+  useEffect(() => { const id = setInterval(() => tick(n => n + 1), 60000); return () => clearInterval(id); }, []);
   const today = todayKey();
+  const [date, setDate] = useState(today);
+  const [year, setYear] = useState(Number(today.slice(0, 4)));
+  const [sel, setSel] = useState(null);
+  const [setupFocus, setSetupFocus] = useState(null);
+  const wm = useWarMap(store, today, !!session?.user?.id);
 
-  const setView = (v) => { setViewState(v); try { localStorage.setItem(VIEW_KEY, v); } catch {} };
-  const openDay = (s) => { setDate(s); setView("day"); };
-
-  const t = darkMode ? {
-    dark: true, bg: "#0a0a0a", card: "#111", border: "#1c1c1c", surface: "#151515", text: "#f2f2f2", sub: "#8a8a8a",
-    dim: "#4d4d4d", track: "#202020", input: "#0c0c0c", inputBorder: "#272727", checkBorder: "#3a3a3a", rowSep: "#181818", empty: "#1a1a1a",
-  } : {
-    dark: false, bg: "#f2f1ed", card: "#fff", border: "#e5e5e5", surface: "#f7f7f5", text: "#1a1a1a", sub: "#6b6b6b",
-    dim: "#b0b0b0", track: "#ececec", input: "#fff", inputBorder: "#dcdcdc", checkBorder: "#c9c9c9", rowSep: "#f0f0f0", empty: "#e9e8e4",
-  };
-
-  // ── Data ──────────────────────────────────────────────────────────────────
-  const config = { ...DEFAULT_CONFIG, ...store.get(K_CONFIG, {}) };
-  const goals  = store.get(K_GOALS, []);
-  const weeks  = store.get(K_WEEKS, {});
-  const months = store.get(K_MONTHS, {});
-
-  // Areas follow the Goals tab sections so colours stay consistent app-wide
-  const sections = ls.get("yz-sections") || DEFAULT_AREAS;
-  const areas = [...Object.entries(sections).map(([id, s]) => ({ id, label: s.label, color: s.color, goal: s.goal })), LIFE_AREA];
-  const areaOf = (id) => areas.find(a => a.id === id) || LIFE_AREA;
-
-  const ratings     = RATINGS.map(r => ({ ...r, label: config.ratingLabels?.[r.id] || r.label }));
-  const ratingById  = (id) => ratings.find(r => r.id === id) || null;
-  const ratingLabel = (id) => ratingById(id)?.label || id;
-
-  const setConfig = (patch) => store.set(K_CONFIG, { ...config, ...patch });
-  const setGoals  = (g) => store.set(K_GOALS, g);
-  const setWeek   = (mon, fn) => { const all = store.get(K_WEEKS, {}); store.set(K_WEEKS, { ...all, [mon]: fn({ ...EMPTY_WEEK, ...(all[mon] || {}) }) }); };
-  const setMonth  = (mk, fn) => { const all = store.get(K_MONTHS, {}); store.set(K_MONTHS, { ...all, [mk]: fn({ ...EMPTY_MONTH, ...(all[mk] || {}) }) }); };
-
-  const getDay = (s) => ({ ...EMPTY_DAY, ...(store.get(daysKey(monthOf(s)), {})[s] || {}) });
-  const updateDay = (s, fn) => {
-    const k = daysKey(monthOf(s));
-    const all = store.get(k, {});
-    store.set(k, { ...all, [s]: fn({ ...EMPTY_DAY, ...(all[s] || {}) }) });
-  };
-
-  const routineFor = (s) => config.routine.filter(r => r.days?.[weekdayIx(s)] && (!r.start || r.start <= s) && (!r.end || s < r.end));
-
-  // Original is kept (marked movedTo) so the day it slipped from still shows it
-  const moveTask = (task, from, to) => {
-    if (from === to) return;
-    updateDay(from, d => ({ ...d, tasks: d.tasks.map(x => (x.id === task.id ? { ...x, movedTo: to } : x)) }));
-    updateDay(to, d => ({ ...d, tasks: [...d.tasks, { id: uid(), text: task.text, area: task.area, done: false, rolled: (task.rolled || 0) + 1, origin: task.origin || from }] }));
-  };
-
-  const weekMetrics = (monday) => {
-    const days = Array.from({ length: 7 }, (_, i) => getDay(addDays(monday, i)));
-    return Object.fromEntries(config.metrics.map(m => {
-      const values = days.map(d => num(d.metrics?.[m.id]));
-      const logged = values.filter(v => v != null);
-      return [m.id, { values, total: logged.reduce((a, b) => a + b, 0), latest: logged.length ? logged[logged.length - 1] : null }];
-    }));
-  };
-
-  // Sum metrics count within the goal's quarter; "latest" metrics take the newest value logged up to today
-  const metricForGoal = (g, m) => {
-    const [qs, qe] = quarterRange(g.year, g.q);
-    let total = 0, latest = null;
-    for (let s = m.agg === "sum" ? qs : addDays(today, -120); s <= (m.agg === "sum" ? qe : today); s = addDays(s, 1)) {
-      if (s > today) break;
-      const v = num(getDay(s).metrics?.[m.id]);
-      if (v != null) { total += v; latest = v; }
-    }
-    return m.agg === "sum" ? total : latest;
-  };
-
-  const goalProgress = (g) => {
-    if (g.target == null) return { pct: g.status === "hit" ? 1 : null, text: g.status };
-    const m = config.metrics.find(x => x.id === g.metricId);
-    const current = m ? metricForGoal(g, m) : g.current;
-    const start = g.start ?? 0;
-    const pct = current == null || g.target === start ? null : clamp01((current - start) / (g.target - start));
-    return { pct, current, text: `${fmtNum(current)} → ${g.target}${g.unit ? ` ${g.unit}` : ""}` };
-  };
-
-  const patchGoal  = (id, patch) => setGoals(goals.map(g => (g.id === id ? { ...g, ...patch } : g)));
-  const deleteGoal = (id) => { if (window.confirm("Delete this goal?")) setGoals(goals.filter(g => g.id !== id)); };
-  // A goal slipping out of a finished quarter lands in the current one, not another past quarter
-  const nextQuarterFor = (g) => {
-    const next = g.q === 4 ? { year: g.year + 1, q: 1 } : { year: g.year, q: g.q + 1 };
-    return quarterRange(next.year, next.q)[1] < today ? { year: Number(today.slice(0, 4)), q: quarterOf(today) } : next;
-  };
-  const moveGoalToNextQuarter = (g) => {
-    const next = nextQuarterFor(g);
-    setGoals([
-      ...goals.map(x => (x.id === g.id ? { ...x, status: "moved" } : x)),
-      { ...g, ...next, id: uid(), status: "open", slips: (g.slips || 0) + 1, current: g.current },
-    ]);
-  };
-
-  const wm = {
-    t, store, today, config, setConfig, goals, setGoals, weeks, setWeek, months, setMonth,
-    getDay, updateDay, routineFor, moveTask, weekMetrics, goalProgress, patchGoal, deleteGoal, moveGoalToNextQuarter, nextQuarterFor,
-    areas, areaOf, ratings, ratingById, ratingLabel, setView,
-    openWeek:  (s) => { setDate(s); setView("week"); },
-    openMonth: (s) => { setDate(s); setView("month"); },
-  };
-
-  const year = Number(date.slice(0, 4));
-  const doy  = Math.round((fromKey(today) - new Date(fromKey(today).getFullYear(), 0, 1)) / 86400000) + 1;
+  const setView = (v) => { setViewState(v); writeLocal(VIEW_KEY, v); window.scrollTo(0, 0); };
+  const openDay = (d) => { setDate(d); setSel({ k: "d", v: d }); setView("month"); };
+  const goSetup = (focus) => { setSetupFocus(focus || null); setView("setup"); };
 
   return (
-    <div style={{ minHeight: "calc(100vh - 52px)", background: t.bg, color: t.text, fontFamily: "system-ui, -apple-system, sans-serif" }}>
-      <style>{`
-        .wm-wrap { max-width: 1180px; margin: 0 auto; padding: 20px 20px 48px; }
-        .wm-wrap.wm-wide { max-width: 1480px; }
-        .wm-wrap *, .wm-wrap *::before, .wm-wrap *::after { box-sizing: border-box; }
-        .wm-grid2 { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-        .wm-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
-        .wm-setup-row { display: flex; gap: 10px; align-items: center; padding: 8px 0; flex-wrap: wrap; }
-        .wm-wrap input:focus, .wm-wrap textarea:focus, .wm-wrap select:focus { border-color: ${t.sub} !important; }
-        .wm-wrap button:focus-visible { outline: 2px solid ${t.sub}; outline-offset: 2px; }
-
-        /* Month: the sheet's page — lists in the cells, weekly goals on the right */
-        .wm-month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)) minmax(0, 1.15fr); grid-template-rows: auto; grid-auto-rows: minmax(132px, auto); gap: 6px; }
-        .wm-month-panel { display: none; }
-        .wm-task-actions { opacity: 0; transition: opacity 0.15s; }
-        .wm-task:hover .wm-task-actions, .wm-task:focus-within .wm-task-actions, .wm-daylist-panel .wm-task-actions { opacity: 1; }
-        .wm-add { opacity: 0.3; transition: opacity 0.15s; }
-        .wm-daycell:hover .wm-add, .wm-weekgoals:hover .wm-add, .wm-add:focus-visible, .wm-daylist-panel .wm-add { opacity: 1; }
-        @media (hover: none) { .wm-task-actions, .wm-add { opacity: 1; } }
-
-        /* Year: the dashboard — quarter bands of goals beside their months */
-        .wm-year { display: grid; grid-template-columns: minmax(0, 1fr) 300px; grid-template-areas: "q top" "q rules"; grid-template-rows: auto 1fr; gap: 16px; align-items: start; }
-        .wm-year-q { grid-area: q; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-        .wm-year-top { grid-area: top; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-        .wm-year-rules { grid-area: rules; min-width: 0; }
-        .wm-qband { display: grid; grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.4fr); gap: 24px; align-items: start; }
-        .wm-qmonths { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-        .wm-mini { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; }
-        .wm-mini-day { aspect-ratio: 1; min-width: 0; padding: 0; border-radius: 4px; font-size: 10px; font-family: inherit; cursor: pointer; display: flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; }
-        .wm-ghost { border: 1px dashed transparent; }
-        .wm-ghost:hover, .wm-ghost:focus { border-color: ${t.inputBorder}; }
-
-        @media (max-width: 1100px) {
-          .wm-year { grid-template-columns: minmax(0, 1fr); grid-template-areas: "top" "q" "rules"; }
-          .wm-year-top { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
-        }
-        @media (max-width: 860px) {
-          .wm-grid2, .wm-qband { grid-template-columns: minmax(0, 1fr); }
-        }
-        @media (max-width: 700px) {
-          .wm-wrap { padding: 14px 12px 40px; }
-          .wm-strip { gap: 4px; }
-          .wm-year-top { grid-template-columns: minmax(0, 1fr); }
-          .wm-qmonths { gap: 8px; }
-          .wm-mini { gap: 2px; }
-          .wm-mini-day { font-size: 0; border-radius: 2px; }
-          .wm-month { grid-template-columns: repeat(7, minmax(0, 1fr)); grid-auto-rows: minmax(48px, auto); gap: 4px; }
-          .wm-weekcol, .wm-cell-body, .wm-cell-pct, .wm-cell-dot { display: none !important; }
-          .wm-daynum { pointer-events: none; }
-          .wm-daycell { cursor: pointer; }
-          .wm-daycell.is-sel { outline: 2px solid ${t.text}; outline-offset: 1px; }
-          .wm-month-panel { display: flex; flex-direction: column; gap: 16px; }
-        }
-      `}</style>
-
-      <div className={`wm-wrap${view === "month" || view === "year" ? " wm-wide" : ""}`}>
-        <header style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap", marginBottom: 18 }}>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 10, color: t.sub, letterSpacing: 3, fontWeight: 700 }}>WAR MAP {Number(today.slice(0, 4))}</div>
-            <div style={{ fontSize: 12, color: t.sub, marginTop: 3 }}>
-              Day {doy} · Week {isoWeek(today)} · Q{quarterOf(today)}
-            </div>
-          </div>
-          <div style={{ flex: 1 }} />
-          <Segmented
-            t={t}
-            value={view}
-            onChange={setView}
-            options={[
-              { id: "year",  label: "Year" },
-              { id: "month", label: "Month" },
-              { id: "week",  label: "Week" },
-              { id: "day",   label: "Day" },
-              { id: "setup", label: "Setup" },
-            ]}
-          />
-        </header>
-
-        {config.mission && view !== "year" && (
-          <button
-            onClick={() => setView("year")}
-            style={{ display: "block", width: "100%", textAlign: "left", background: "none", border: "none", borderLeft: `2px solid ${t.dim}`, padding: "2px 0 2px 12px", marginBottom: 18, color: t.sub, fontSize: 12, fontStyle: "italic", lineHeight: 1.5, cursor: "pointer", fontFamily: "inherit" }}
-          >{config.mission}</button>
-        )}
-
-        {view === "day"   && <DayView   wm={wm} date={date} setDate={setDate} />}
-        {view === "week"  && <WeekView  wm={wm} date={date} setDate={setDate} openDay={openDay} />}
-        {view === "month" && <MonthView wm={wm} date={date} setDate={setDate} openDay={openDay} />}
-        {view === "year"  && <YearView  wm={wm} year={year} setDate={setDate} openDay={openDay} />}
-        {view === "setup" && <SetupView wm={wm} />}
-      </div>
+    <div className="wm" style={{ minHeight: "calc(100vh - 52px)", background: C.white, color: C.ink, fontFamily: BODY }}>
+      <style>{CSS}</style>
+      <Header wm={wm} view={view} setView={(v) => { setSetupFocus(null); setView(v); }} />
+      {view === "year" && <YearView wm={wm} year={year} setYear={setYear} openDay={openDay} goSetup={goSetup} />}
+      {view === "month" && <MonthView wm={wm} date={date} setDate={setDate} sel={sel} setSel={setSel} synced={synced} />}
+      {view === "setup" && <SetupView key={setupFocus || "setup"} wm={wm} focus={setupFocus} />}
     </div>
   );
 }
