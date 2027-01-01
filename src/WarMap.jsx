@@ -703,7 +703,7 @@ function YearView({ wm, year, setYear, openDay, goSetup }) {
       </div>
     )}
     <MissionsBand wm={wm} year={year} />
-    <main className="wm-wrap" style={{ paddingBlock: "40px 64px", display: "flex", flexDirection: "column", gap: 44 }}>
+    <main className="wm-wrap" style={{ paddingBlock: "22px 64px", display: "flex", flexDirection: "column", gap: 44 }}>
       <WallPlanner wm={wm} year={year} setYear={setYear} openDay={openDay} onReview={setReviewQ} onEditGoal={setEditing} />
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(380px, 100%), 1fr))", gap: 40 }}>
         <Rules wm={wm} goSetup={goSetup} />
@@ -730,7 +730,7 @@ function MissionsBand({ wm, year }) {
   const setSide = (next) => wm.setMission(year, { side: next });
   return (
     <section aria-label={`${year} missions`} style={{ background: C.green, color: C.ink }}>
-      <div className="wm-wrap" style={{ paddingBlock: "28px 36px", display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="wm-wrap" style={{ paddingBlock: "20px 26px", display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <span style={{ fontSize: 13, fontWeight: 700, letterSpacing: ".06em" }}>MAIN MISSION · {year}</span>
           <span style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -760,10 +760,10 @@ function MissionsBand({ wm, year }) {
           <h1 style={{ margin: 0, fontFamily: DISPLAY, fontSize: "clamp(26px, 3vw, 40px)", lineHeight: 1.1, fontWeight: 700, letterSpacing: "-.02em", textWrap: "balance", overflowWrap: "anywhere", opacity: m.main ? 1 : 0.6 }}>
             {m.main || `The one thing that makes ${year} a win.`}
           </h1>
-          {wm.config.mission && <p style={{ margin: 0, fontSize: 16, lineHeight: 1.5, maxWidth: 860 }}>{wm.config.mission}</p>}
+          {wm.config.mission && <p style={{ margin: 0, fontSize: 15, lineHeight: 1.45, maxWidth: 1120 }}>{wm.config.mission}</p>}
         </>)}
 
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginTop: 18 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginTop: 8 }}>
           <h2 style={h2}>Side missions</h2>
           {side.length > 0 && <span style={{ fontFamily: DISPLAY, fontSize: 16, fontWeight: 500 }}>{done} of {side.length} done</span>}
         </div>
@@ -788,7 +788,7 @@ function MissionsBand({ wm, year }) {
           )}
           {!adding && (
             <button type="button" onClick={() => setAdding(true)} className="wm-hover" aria-label="Add a side mission"
-              style={{ flex: side.length && !narrow ? "0 0 104px" : "1 1 100%", minHeight: side.length && !narrow ? 150 : 64, border: "2px dashed rgba(11,11,16,.45)", borderRadius: 16, background: "transparent", color: C.ink, cursor: "pointer", display: "flex", flexDirection: side.length && !narrow ? "column" : "row", alignItems: "center", justifyContent: "center", gap: 6, fontSize: 15, fontWeight: 700 }}>
+              style={{ flex: side.length && !narrow ? "0 0 104px" : "1 1 100%", minHeight: side.length && !narrow ? 112 : 56, border: "2px dashed rgba(11,11,16,.45)", borderRadius: 16, background: "transparent", color: C.ink, cursor: "pointer", display: "flex", flexDirection: side.length && !narrow ? "column" : "row", alignItems: "center", justifyContent: "center", gap: 6, fontSize: 15, fontWeight: 700 }}>
               <span aria-hidden="true" style={{ fontFamily: DISPLAY, fontSize: side.length && !narrow ? 28 : 20, lineHeight: 1 }}>+</span>
               {side.length ? "Add" : "Add a side mission"}
             </button>
@@ -808,7 +808,7 @@ function SideMissionCard({ wm, year, s, count, onToggle, onRemove }) {
     : (s.done ? "Done" : "Tick it when it's done");
   const pct = s.done ? 1 : goals.length ? hit / goals.length : 0;
   return (
-    <div style={{ minWidth: 0, background: C.white, borderRadius: 16, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 10, minHeight: 150 }}>
+    <div style={{ minWidth: 0, background: C.white, borderRadius: 16, padding: "12px 16px 14px", display: "flex", flexDirection: "column", gap: 8, minHeight: 112 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: ".04em", textTransform: "uppercase", color: C.greenText, minWidth: 0, overflowWrap: "anywhere" }}>{area ? area.name : "Side mission"}</span>
         <span style={{ display: "flex", alignItems: "center", gap: 2 }}>
@@ -849,9 +849,9 @@ function WallPlanner({ wm, year, setYear, openDay, onReview, onEditGoal }) {
   const anyRated = Object.values(counts).some(Boolean);
   return (
     <section aria-label={`${year}, quarter by quarter`} style={{ display: "flex", flexDirection: "column" }}>
-      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12, paddingBottom: 14 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12, paddingBottom: 10 }}>
         <span style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <h2 style={{ ...h2, fontSize: 30, letterSpacing: "-.02em" }}>The year, quarter by quarter</h2>
+          <h2 style={{ ...h2, fontSize: 26, letterSpacing: "-.02em" }}>The year, quarter by quarter</h2>
           <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <StepBtn left label="Previous year" onClick={() => setYear(year - 1)} />
             <span style={{ fontFamily: DISPLAY, fontSize: 18, fontWeight: 700, minWidth: 48, textAlign: "center" }}>{year}</span>
